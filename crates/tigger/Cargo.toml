@@ -1,0 +1,10 @@
+[package]
+name = "tigger"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+api = { path = "../api" }
+domain = { path = "../domain" }
+agent_runtime = { path = "../agent_runtime" }
+axum = { workspace = true }

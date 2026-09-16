@@ -1,0 +1,23 @@
+[workspace]
+members = [
+    "crates/app",
+    "crates/infrastructure",
+    "crates/api",
+    "crates/tigger",
+    "crates/domain",
+    "crates/agent_runtime",
+    "crates/types",
+]
+resolver = "2"
+
+[workspace.dependencies]
+# web 框架
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+
+# 序列化
+serde = { version = "1", features = ["derive"] }
+
+# 日志（类似 Java SLF4J + Logback）
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,0 +1,1 @@
+//agent_runtime用于在domain和trigger层之间对流式输出,提示词富华,上下文剪裁等做处理,防止trigger中内容过多导致难以扩展
