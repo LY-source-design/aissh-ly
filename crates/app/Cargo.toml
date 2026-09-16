@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+domain = { path = "../domain" }
 infrastructure = { path = "../infrastructure" }
 tigger = { path = "../tigger" }
 axum = { workspace = true }

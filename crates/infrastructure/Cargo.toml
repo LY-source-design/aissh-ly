@@ -5,3 +5,6 @@ edition = "2024"
 
 [dependencies]
 domain = { path = "../domain" }
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+tracing = { workspace = true }
