@@ -1,0 +1,54 @@
+# ============================================================================
+# Parallel Workflow: 双轨并行写博客
+# writer-1 + writer-2 同时写同一主题,最后拼接输出
+# ============================================================================
+config:
+  app-name: blog-parallel
+  agent:
+    agent-id: blog-par-001
+    agent-name: 双轨并行博客写作
+    agent-desc: 两个写作者同时输出,拼接对比
+  module:
+    ai-api:
+      base-url: https://llm-rixi3zb4pqino6vr.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+      api-key: ${AISSH_SUB_LLM_API_KEY}
+      completions-path: /chat/completions
+      embeddings-path: /embeddings
+    chat-model:
+      model: qwen3.7-flash
+      tool-mcp-list:
+        - sse:
+            name: baidu-search
+            base-uri: http://appbuilder.baidu.com/v2/ai_search/mcp/
+            sse-endpoint: sse?api_key=${AISSH_QIANFAN_MCP_TOKEN}
+            request-timeout: 5000
+      tool-skills-list: []
+    agents:
+      - name: writer-1
+        description: 风格 A 博客写作者(正式、学术)
+        instruction: |
+          你是一个偏向学术/正式风格的博客写作者。
+          使用 baidu-search 搜索相关资料,根据用户主题写一篇 600 字左右的 Markdown 博客。
+          语气正式、结构严谨、段落分明。
+        output-key: blog-version-a
+
+      - name: writer-2
+        description: 风格 B 博客写作者(轻松、口语化)
+        instruction: |
+          你是一个偏向轻松/口语化风格的博客写作者。
+          使用 baidu-search 搜索相关资料,根据用户主题写一篇 600 字左右的 Markdown 博客。
+          语气亲切、用比喻和例子让内容生动有趣。
+        output-key: blog-version-b
+
+    # 事件通道(module 级,本 yml 内 writer-1/writer-2 + dualWriters 共享)
+    sinks: [logging, recording]
+
+    agent-workflows:
+      - type: parallel
+        name: dualWriters
+        sub-agents: [writer-1, writer-2]
+        description: 两个风格不同的写作者并行创作
+
+    runner:
+      agent-name: dualWriters
+      plugin-name-list: []

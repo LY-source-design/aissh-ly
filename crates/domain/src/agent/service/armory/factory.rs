@@ -1,0 +1,218 @@
+// armory/factory：ArmoryDynamicContext + ArmoryFactory
+// 对应 Java 端 DefaultArmoryFactory.DynamicContext + DefaultArmoryFactory
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use rig::providers::openai;
+
+use super::event::{AgentEventSink, CompositeSink, EventSequence, NoopSink, build_from_configs};
+use super::runner::AgentEntry;
+use crate::agent::service::armory::runner::AgentRegistry;
+use crate::agent::model::entity::armory_command::ArmoryCommandEntity;
+use crate::agent::model::valobj::agent_config::{AgentWorkflow, Module};
+use crate::agent::model::valobj::agent_register::AiAgentRegisterVO;
+use crate::framework::chain_of_responsibility::NodeRegistry;
+
+// ============================================================================
+// MCP 占位类型 — 当 matter/mcp 模块未实现时使用
+// 后续 matter::mcp 实现好后直接替换掉即可
+// ============================================================================
+
+/// MCP 客户端工厂占位（matter 模块未实现时的 stub）
+#[derive(Default, Clone)]
+pub struct McpClientFactoryStub;
+impl McpClientFactoryStub {
+    pub fn new() -> Self { Self }
+}
+
+/// MCP 客户端注册表占位（matter 模块未实现时的 stub）
+#[derive(Default, Clone)]
+pub struct McpClientRegistryStub;
+impl McpClientRegistryStub {
+    pub fn new() -> Self { Self }
+    pub fn len(&self) -> usize { 0 }
+    pub fn is_empty(&self) -> bool { true }
+}
+
+// ============================================================================
+// Agent 装配动态上下文
+// ============================================================================
+
+/// 装配动态上下文（责任链数据传输载体）
+/// 对应 Java DefaultArmoryFactory.DynamicContext
+pub struct ArmoryDynamicContext {
+    /// AI API 客户端（对应 Java openAiApi）
+    pub openai_client: Option<Arc<openai::Client>>,
+    /// 已装配的 agent 组（对应 Java agentGroup: Map<String, BaseAgent>）
+    pub agent_group: HashMap<String, AgentEntry>,
+    /// 当前 workflow 索引（对应 Java currentStepIndex）
+    pub current_step_index: AtomicUsize,
+    /// 当前 workflow 配置（对应 Java currentAgentWorkflow）
+    pub current_agent_workflow: Option<AgentWorkflow>,
+    /// 兜底 KV（对应 Java dataObjects）
+    pub data_objects: HashMap<String, Arc<dyn Any + Send + Sync>>,
+    /// 事件通道 sink(装饰器织入用)
+    pub event_sink: Arc<dyn AgentEventSink>,
+    /// 全局事件序列号生成器
+    pub event_sequence: Arc<EventSequence>,
+}
+
+impl ArmoryDynamicContext {
+    pub fn new() -> Self {
+        Self {
+            openai_client: None,
+            agent_group: HashMap::new(),
+            current_step_index: AtomicUsize::new(0),
+            current_agent_workflow: None,
+            data_objects: HashMap::new(),
+            event_sink: Arc::new(NoopSink),
+            event_sequence: Arc::new(EventSequence::default()),
+        }
+    }
+
+    /// 注入事件通道(装配前调用,覆盖默认 NoopSink)
+    pub fn with_event_sink(mut self, sink: Arc<dyn AgentEventSink>, seq: Arc<EventSequence>) -> Self {
+        self.event_sink = sink;
+        self.event_sequence = seq;
+        self
+    }
+
+    pub fn set_value<T: Any + Send + Sync + 'static>(&mut self, key: &str, v: T) {
+        self.data_objects.insert(key.to_string(), Arc::new(v));
+    }
+
+    pub fn get_value<T: Any + Send + Sync + 'static>(&self, key: &str) -> Option<&T> {
+        self.data_objects.get(key).and_then(|arc| arc.downcast_ref::<T>())
+    }
+
+    pub fn query_agent_list(&self, names: &[String]) -> Vec<AgentEntry> {
+        names
+            .iter()
+            .filter_map(|n| self.agent_group.get(n).cloned())
+            .collect()
+    }
+
+    pub fn add_current_step_index(&self) {
+        self.current_step_index.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn get_current_step_index(&self) -> usize {
+        self.current_step_index.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for ArmoryDynamicContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ============================================================================
+// ArmoryFactory — 装配工厂
+// ============================================================================
+
+/// 装配工厂（对应 Java DefaultArmoryFactory）
+///
+/// 持有：
+/// - NodeRegistry：责任链节点注册表（避免循环引用）
+/// - AgentRegistry：装配完成的 Agent 注册表
+/// - event_sink / event_sequence：事件通道（可选，未设置则用 NoopSink）
+pub struct ArmoryFactory {
+    node_registry: Arc<NodeRegistry<ArmoryCommandEntity, ArmoryDynamicContext, AiAgentRegisterVO>>,
+    agent_registry: Arc<AgentRegistry>,
+    event_sink: Arc<dyn AgentEventSink>,
+    event_sequence: Arc<EventSequence>,
+}
+
+impl ArmoryFactory {
+    pub fn new() -> Self {
+        Self {
+            node_registry: Arc::new(NodeRegistry::new()),
+            agent_registry: Arc::new(AgentRegistry::new()),
+            event_sink: Arc::new(NoopSink),
+            event_sequence: Arc::new(EventSequence::default()),
+        }
+    }
+
+    /// 注入事件通道(在 init_nodes 之后、accept_armory_agents 之前调用)
+    pub fn with_event_sink(mut self, sink: Arc<dyn AgentEventSink>) -> Self {
+        self.event_sink = sink;
+        // 每次注入新 sink 时重置序列号,避免跨装配会话序号混淆
+        self.event_sequence = Arc::new(EventSequence::default());
+        self
+    }
+
+    /// 创建带事件通道的 DynamicContext
+    ///
+    /// 事件通道来源(优先级从高到低):
+    /// 1. module.sinks(yml 配置,module 级,所有 agent + workflow 共享)
+    /// 2. factory.event_sink(with_event_sink 注入,主要用于测试收集事件)
+    /// 两者非 Noop 时自动组合成 CompositeSink。
+    pub fn create_context(&self, module: &Module) -> ArmoryDynamicContext {
+        // 从 yml module.sinks 构建 sink(module 级,本 yml 内共享)
+        let yml_sink = build_from_configs(&module.sinks);
+
+        // 若 factory 注入了全局 sink(非 Noop),与 yml sink 组合;否则直接用 yml sink
+        let sink: Arc<dyn AgentEventSink> = {
+            let has_global = !(self.event_sink.as_ref() as &dyn std::any::Any).is::<NoopSink>();
+            if has_global {
+                Arc::new(CompositeSink::new(vec![yml_sink, self.event_sink.clone()]))
+            } else {
+                yml_sink
+            }
+        };
+
+        ArmoryDynamicContext::new()
+            .with_event_sink(sink, self.event_sequence.clone())
+    }
+
+    /// 初始化责任链节点并注册到 NodeRegistry
+    /// 必须在使用 factory 前调用一次
+    pub fn init_nodes(&self) {
+        use super::node::{
+            RootNode, AiApiNode, ChatModelNode, AgentNode, AgentWorkFlowNode, RunnerNode,
+        };
+        use super::node::workflow::{LoopWorkflowNode, SequentialWorkflowNode, ParallelWorkflowNode};
+        use crate::framework::chain_of_responsibility::panic_handler;
+
+        let default: Arc<dyn crate::framework::chain_of_responsibility::StrategyHandler<ArmoryCommandEntity, ArmoryDynamicContext, AiAgentRegisterVO>> = panic_handler();
+        let nr = &self.node_registry;
+        let ar = &self.agent_registry;
+
+        // 注册节点（每个节点都从 NodeRegistry 查找下一个，避免循环引用）
+        nr.register_dyn("rootNode", Arc::new(RootNode::new(nr.clone(), default.clone())));
+        nr.register_dyn("aiApiNode", Arc::new(AiApiNode::new(nr.clone(), default.clone())));
+        nr.register_dyn("chatModelNode", Arc::new(ChatModelNode::new(nr.clone(), default.clone())));
+        nr.register_dyn("agentNode", Arc::new(AgentNode::new(nr.clone(), default.clone())));
+        nr.register_dyn("agentWorkFlowNode", Arc::new(AgentWorkFlowNode::new(nr.clone(), default.clone())));
+        nr.register_dyn("loopNode", Arc::new(LoopWorkflowNode::new(nr.clone(), default.clone())));
+        nr.register_dyn("sequentialNode", Arc::new(SequentialWorkflowNode::new(nr.clone(), default.clone())));
+        nr.register_dyn("parallelNode", Arc::new(ParallelWorkflowNode::new(nr.clone(), default.clone())));
+        nr.register_dyn("runnerNode", Arc::new(RunnerNode::new(nr.clone(), ar.clone())));
+
+        tracing::info!("ArmoryFactory 节点初始化完成，共注册 {} 个节点", nr.len());
+    }
+
+    pub fn node_registry(&self) -> &Arc<NodeRegistry<ArmoryCommandEntity, ArmoryDynamicContext, AiAgentRegisterVO>> {
+        &self.node_registry
+    }
+
+    pub fn agent_registry(&self) -> &Arc<AgentRegistry> {
+        &self.agent_registry
+    }
+
+    /// MCP 占位方法 — matter::mcp 模块未实现时返回空 stub
+    #[allow(dead_code)]
+    pub fn mcp_registry(&self) -> &McpClientRegistryStub {
+        &McpClientRegistryStub
+    }
+}
+
+impl Default for ArmoryFactory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
