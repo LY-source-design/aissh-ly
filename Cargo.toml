@@ -40,3 +40,19 @@ tokio-stream = "0.1"
 async-trait = "0.1"
 futures = "0.3"
 parking_lot = "0.12"
+
+# SSH 客户端(纯 Rust,tokio 原生)
+# 注意: 关闭 default(aws-lc-rs 需 nasm), 改用 ring 后端
+# (ring 的 crates.io 包自带预生成 .o, 无需 nasm/perl), 关闭 aws-lc-rs
+russh = { version = "0.63", default-features = false, features = ["flate2", "rsa", "ring"] }
+# ssh-key 仍为预发布版本, 与 russh 0.63 锁定的版本保持一致
+ssh-key = "=0.7.0-rc.11"
+
+# 本地数据库(SQLite,bundled 自动编译 C 源码,零外部依赖)
+rusqlite = { version = "0.40", features = ["bundled"] }
+
+# 凭据加密(AES-256-GCM)
+aes-gcm = "0.11"
+
+# HTTP 中间件(CORS 等)
+tower-http = { version = "0.6", features = ["cors"] }

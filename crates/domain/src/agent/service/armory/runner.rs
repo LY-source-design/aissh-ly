@@ -31,7 +31,18 @@ pub type AgentEventStream = Pin<Box<dyn Stream<Item = AgentEvent> + Send>>;
 #[async_trait]
 pub trait AgentRunner: Send + Sync {
     /// 非流式入口:传 message,等完整 String 返回
-    async fn run(&self, user_id: &str, session_id: &str, message: String) -> anyhow::Result<String>;
+    ///
+    /// terminal_session_id:SSH 终端会话 ID(对齐 Java ChatRequestDTO.terminalSessionId),
+    /// 由 HTTP 层从请求 DTO 传入,经 case 层透传到 agent 执行期。当前仅传导,实际
+    /// 绑定到 SSH 工具的逻辑(Java AiCallNode.setCurrentTerminalSession)属 case 层,
+    /// 后续实现。
+    async fn run(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        terminal_session_id: Option<&str>,
+        message: String,
+    ) -> anyhow::Result<String>;
 
     /// 流式入口:传 message,返回事件 stream(逐个 yield AgentEvent)
     /// 实现者需在 spawn task 里同步发 sink + 推 mpsc channel 给上层
@@ -39,6 +50,7 @@ pub trait AgentRunner: Send + Sync {
         &self,
         user_id: &str,
         session_id: &str,
+        terminal_session_id: Option<&str>,
         message: String,
     ) -> AgentEventStream;
 }
@@ -54,10 +66,16 @@ pub enum AgentEntry {
 
 #[async_trait]
 impl AgentRunner for AgentEntry {
-    async fn run(&self, user_id: &str, session_id: &str, message: String) -> anyhow::Result<String> {
+    async fn run(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        terminal_session_id: Option<&str>,
+        message: String,
+    ) -> anyhow::Result<String> {
         match self {
-            AgentEntry::Single(r) => r.run(user_id, session_id, message).await,
-            AgentEntry::Workflow(r) => r.run(user_id, session_id, message).await,
+            AgentEntry::Single(r) => r.run(user_id, session_id, terminal_session_id, message).await,
+            AgentEntry::Workflow(r) => r.run(user_id, session_id, terminal_session_id, message).await,
         }
     }
 
@@ -65,11 +83,12 @@ impl AgentRunner for AgentEntry {
         &self,
         user_id: &str,
         session_id: &str,
+        terminal_session_id: Option<&str>,
         message: String,
     ) -> AgentEventStream {
         match self {
-            AgentEntry::Single(r) => r.run_stream(user_id, session_id, message),
-            AgentEntry::Workflow(r) => r.run_stream(user_id, session_id, message),
+            AgentEntry::Single(r) => r.run_stream(user_id, session_id, terminal_session_id, message),
+            AgentEntry::Workflow(r) => r.run_stream(user_id, session_id, terminal_session_id, message),
         }
     }
 }

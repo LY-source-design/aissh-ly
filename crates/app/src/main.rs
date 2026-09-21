@@ -5,26 +5,37 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use domain::agent::service::armory::matter::mcp::server::build_ssh_execute_tool;
+use domain::agent::service::armory::matter::skills::SkillLoaderConfig;
 use domain::agent::service::armory::{ArmoryFactory, ArmoryService};
 use domain::agent::AgentConfigRepository;
+use domain::ssh::{
+    SshConnectionRepository, SshConnectionService, SshSessionPort, SshTerminalService,
+    TerminalSessionPort,
+};
+use infrastructure::adapter::port::ssh::{RusshSessionPort, RusshTerminalPort};
+use infrastructure::adapter::repository::ssh::{default_db_path, SqliteSshConnectionRepository};
 use infrastructure::adapter::repository::config_yml::YamlAgentConfigRepository;
 use tigger::{AppState, router};
 use tracing::{error, info};
 
 /// 启动时从 yml 加载 agent 配置
 fn load_agent_configs() -> Result<Vec<domain::agent::model::valobj::agent_config::AgentConfig>, Box<dyn std::error::Error + Send + Sync>> {
-    let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("infrastructure")
-        .join("resources")
-        .join("agent_config")
-        .join("agents.yml");
+    let manifest_path = resources_dir().join("agent_config").join("agents.yml");
 
     let repo = YamlAgentConfigRepository::new(manifest_path);
     let config_map = repo.load_all()?;
 
     // HashMap → Vec（取 value）
     Ok(config_map.into_values().collect())
+}
+
+/// 资源配置根目录（yml 清单、Skills 技能书的共同 base）
+fn resources_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("infrastructure")
+        .join("resources")
 }
 
 #[tokio::main]
@@ -48,13 +59,56 @@ async fn main() {
     info!("📂 加载了 {} 个 agent 配置", configs.len());
 
     // === Step 2: 创建 ArmoryFactory + 初始化责任链节点 ===
-    let factory = Arc::new(ArmoryFactory::new());
+    // 注入 Skills resource 根目录(yml path 相对该目录解析,替代 Java classpath)
+    let factory = Arc::new(
+        ArmoryFactory::new().with_skill_loader_config(SkillLoaderConfig::new(resources_dir())),
+    );
     factory.init_nodes();
     info!("🔧 ArmoryFactory 初始化完成");
 
-    // === Step 3: async 装配所有 agent（含 MCP 工具初始化）===
+    // === Step 2.5: SSH 链路装配(前置,因 local 工具需引用 SshTerminalService) ===
+    // SQLite 数据库初始化（data/aissh.db，可通过 AISSH_DB_PATH 环境变量覆盖）
+    let db_path = default_db_path();
+    let ssh_repo = match SqliteSshConnectionRepository::open(&db_path).await {
+        Ok(repo) => repo,
+        Err(e) => {
+            error!("❌ SSH 数据库初始化失败: {}", e);
+            return;
+        }
+    };
+    info!("📂 SSH 数据库已初始化: {}", db_path.display());
+
+    let ssh_repo: Arc<dyn SshConnectionRepository> = Arc::new(ssh_repo);
+    let session_port = Arc::new(RusshSessionPort::new());
+    let terminal_port = Arc::new(RusshTerminalPort::new(session_port.clone()));
+    let session_port_dyn: Arc<dyn SshSessionPort> = session_port;
+    let terminal_port_dyn: Arc<dyn TerminalSessionPort> = terminal_port;
+
+    let ssh_connection_service = Arc::new(SshConnectionService::new(
+        ssh_repo,
+        session_port_dyn.clone(),
+    ));
+    let ssh_terminal_service = Arc::new(SshTerminalService::new(
+        session_port_dyn,
+        terminal_port_dyn,
+    ));
+    info!("🔧 SSH 服务装配完成");
+
+    // === Step 2.6: 注册 local MCP 工具(在装配 agent 前) ===
+    // sshExecute 对应 ssh-agent.yml 中 tool-mcp-list.local.name
+    // 装配期 init_local_tools 会按名从 LocalToolRegistry clone 一份 DynamicTool
+    factory.local_tool_registry().register(
+        "sshExecute",
+        build_ssh_execute_tool(ssh_terminal_service.clone()),
+    );
+    info!(
+        "🔧 local 工具注册完成: LocalToolRegistry 共 {} 个",
+        factory.local_tool_registry().len()
+    );
+
+    // === Step 3: async 装配所有 agent（含 MCP + local 工具初始化）===
     // accept_armory_agents 内部会先 async 连接 MCP 服务器（Streamable HTTP / Legacy SSE / Stdio）,
-    // 再启动同步责任链完成 Agent 构建
+    // 同步收集 local 工具(DynamicTool),再启动同步责任链完成 Agent 构建
     let service = ArmoryService::new(factory.clone());
     if let Err(e) = service.accept_armory_agents(configs).await {
         error!("❌ Agent 装配失败: {}", e);
@@ -70,19 +124,21 @@ async fn main() {
     let state = AppState {
         registry: factory.agent_registry().clone(),
         _factory: factory.clone(), // 持有 ArmoryFactory 生命周期 = App 生命周期
+        ssh_connection_service,
+        ssh_terminal_service,
     };
 
     let app = router(state);
 
-    let listener = match tokio::net::TcpListener::bind("0.0.0.0:3000").await {
+    let listener = match tokio::net::TcpListener::bind("0.0.0.0:8080").await {
         Ok(l) => l,
         Err(e) => {
-            error!(err = %e, "Failed to bind port 3000");
+            error!(err = %e, "Failed to bind port 8080");
             return;
         }
     };
 
-    info!("🚀 Server running at http://localhost:3000");
+    info!("🚀 Server running at http://localhost:8080");
 
     if let Err(e) = axum::serve(listener, app).await {
         error!(err = %e, "Server exited with error");

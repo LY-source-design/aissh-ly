@@ -3,3 +3,4 @@ pub mod adapter;
 pub mod dao;
 pub mod framework;
 pub mod gateway;
+pub mod security;

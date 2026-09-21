@@ -25,6 +25,7 @@ use axum::{
     Json, Router,
 };
 use domain::agent::{AgentEvent, AgentEventKind, AgentRegistry, ArmoryFactory};
+use domain::ssh::{SshConnectionService, SshTerminalService};
 use futures::StreamExt;
 
 use crate::http::dto::*;
@@ -40,6 +41,8 @@ pub struct AppState {
     /// 持有 ArmoryFactory 生命周期 = 应用生命周期
     /// 关键:ArmoryFactory 内部持有 McpClientRegistry → 持有所有 MCP RunningService
     pub _factory: Arc<ArmoryFactory>,
+    pub ssh_connection_service: Arc<SshConnectionService>,
+    pub ssh_terminal_service: Arc<SshTerminalService>,
 }
 
 // ============================================================================
@@ -50,7 +53,7 @@ pub struct AppState {
 pub fn agent_routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/query_ai_agent_config_list", get(query_agent_list))
-        .route("/api/v1/create_session", post(create_session))
+        .route("/api/v1/create_session", post(create_session).get(create_session_get))
         .route("/api/v1/chat", post(chat))
         .route("/api/v1/chat_stream", post(chat_stream))
 }
@@ -87,6 +90,15 @@ async fn create_session(
     Json(ApiResponse::ok(CreateSessionResponse { session_id }))
 }
 
+/// GET /api/v1/create_session?agentId=xxx&userId=xxx
+/// 对齐 Java AgentServiceController#createSession(GET) 便捷接口
+async fn create_session_get(
+    State(state): State<AppState>,
+    axum::extract::Query(req): axum::extract::Query<CreateSessionRequest>,
+) -> Json<ApiResponse<CreateSessionResponse>> {
+    create_session(State(state), Json(req)).await
+}
+
 // ============================================================================
 // 3. 非流式对话 — 直接调 runner.run() 等完整结果
 // ============================================================================
@@ -115,10 +127,10 @@ async fn chat(
         }
     };
 
-    // 2. 调非流式 run() 等完整 String
+    // 2. 调非流式 run() 等完整 String(透传 terminal_session_id 给 runner 层)
     match vo
         .runner
-        .run(&req.user_id, &session_id, req.message)
+        .run(&req.user_id, &session_id, req.terminal_session_id.as_deref(), req.message)
         .await
     {
         Ok(content) => Json(ApiResponse::ok(ChatResponse { content, session_id })).into_response(),
@@ -165,9 +177,14 @@ async fn chat_stream(
         }
     };
 
-    // 2. runner stream: AgentEvent → 按 kind 路由到 SSE event name
+    // 2. runner stream: AgentEvent → 按 kind 路由到 SSE event name(透传 terminal_session_id)
     let sid_for_filter = session_id.clone();
-    let event_stream = vo.runner.run_stream(&req.user_id, &session_id, req.message);
+    let event_stream = vo.runner.run_stream(
+        &req.user_id,
+        &session_id,
+        req.terminal_session_id.as_deref(),
+        req.message,
+    );
     let sse_event_stream = event_stream
         .filter_map(move |ev: AgentEvent| {
             let sid = sid_for_filter.clone();

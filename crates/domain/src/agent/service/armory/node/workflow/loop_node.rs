@@ -54,13 +54,13 @@ impl LoopWorkflowRunner {
         self.sink.on_event(ev).await;
     }
 
-    async fn run_inner(&self, user_id: &str, session_id: &str, message: String) -> anyhow::Result<String> {
+    async fn run_inner(&self, user_id: &str, session_id: &str, terminal_session_id: Option<&str>, message: String) -> anyhow::Result<String> {
         let mut current_input = message;
         let mut last_output = String::new();
 
         for i in 0..self.max_iterations {
             tracing::info!("[Loop:{}] iteration {}", self.name, i + 1);
-            let output = self.sub_agent.run(user_id, session_id, current_input.clone()).await?;
+            let output = self.sub_agent.run(user_id, session_id, terminal_session_id, current_input.clone()).await?;
             last_output = output.clone();
 
             let lower = output.to_lowercase();
@@ -81,7 +81,7 @@ impl LoopWorkflowRunner {
 
 #[async_trait]
 impl AgentRunner for LoopWorkflowRunner {
-    async fn run(&self, user_id: &str, session_id: &str, message: String) -> anyhow::Result<String> {
+    async fn run(&self, user_id: &str, session_id: &str, terminal_session_id: Option<&str>, message: String) -> anyhow::Result<String> {
         tracing::info!("[Loop:{}] start, max={}", self.name, self.max_iterations);
 
         // WorkflowStart(把 max_iterations 带进 input,便于前端展示)
@@ -91,7 +91,7 @@ impl AgentRunner for LoopWorkflowRunner {
         start_ev.input = Some(format!("max_iterations={}\n{}", self.max_iterations, message));
         self.emit(start_ev).await;
 
-        let result = self.run_inner(user_id, session_id, message).await;
+        let result = self.run_inner(user_id, session_id, terminal_session_id, message).await;
 
         // WorkflowComplete(无论成功失败都发,error 字段填上)
         let mut end_ev = AgentEvent::new(
@@ -111,11 +111,13 @@ impl AgentRunner for LoopWorkflowRunner {
         &self,
         user_id: &str,
         session_id: &str,
+        terminal_session_id: Option<&str>,
         message: String,
     ) -> AgentEventStream {
         let this = self.clone();
         let user_id = user_id.to_string();
         let session_id = session_id.to_string();
+        let terminal_session_id = terminal_session_id.map(|s| s.to_string());
         let (mut tx, rx) = futures::channel::mpsc::channel::<AgentEvent>(256);
 
         tokio::spawn(async move {
@@ -137,7 +139,7 @@ impl AgentRunner for LoopWorkflowRunner {
             for i in 0..this.max_iterations {
                 tracing::info!("[Loop:{}] stream iteration {}", this.name, i + 1);
 
-                let sub_stream = this.sub_agent.run_stream(&user_id, &session_id, current_input.clone());
+                let sub_stream = this.sub_agent.run_stream(&user_id, &session_id, terminal_session_id.as_deref(), current_input.clone());
                 let mut sub_stream = Box::pin(sub_stream);
 
                 while let Some(ev) = sub_stream.next().await {

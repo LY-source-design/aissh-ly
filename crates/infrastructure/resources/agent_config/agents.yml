@@ -1,10 +1,4 @@
 # Agent 清单：声明启用哪些 agent 配置文件
 agents:
-  - id: sequential-blog
-    file: ../sequential-blog-workflow.yml
-  - id: parallel-blog
-    file: ../parallel-blog-workflow.yml
-  - id: loop-code
-    file: ../loop-code-workflow.yml
-  - id: mcp-test
-    file: ../mcp-test.yml
+  - id: sshAgent
+    file: ../ssh-agent.yml

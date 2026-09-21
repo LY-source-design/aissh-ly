@@ -12,6 +12,9 @@ tokio = { workspace = true, features = ["sync"] }
 futures = { workspace = true }
 async-trait = { workspace = true }
 
+# SSH 连接 ID / 终端会话 ID 生成
+uuid = { workspace = true, features = ["v4"] }
+
 tracing = { workspace = true }
 anyhow = { workspace = true }
 

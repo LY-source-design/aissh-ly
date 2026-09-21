@@ -43,6 +43,27 @@ impl EventAgent {
 
     pub fn agent_name(&self) -> &str { &self.agent_name }
 
+    /// 将 terminalSessionId 注入到用户消息前缀,使 LLM 能拿到真实值
+    ///
+    /// 对齐 Java AiCallNode.setCurrentTerminalSession() + PromptService 动态 prompt:
+    /// Java 用 ThreadLocal 绑定 + prompt 拼接环境信息;Rust 无 ThreadLocal,
+    /// 改为直接在消息前注入 terminalSessionId 上下文块,LLM 读到后原样传入工具。
+    ///
+    /// start_ev.input 记录原始用户消息(日志干净),agent.runner() 收到注入后的完整消息。
+    fn inject_terminal_context(message: String, terminal_session_id: Option<&str>) -> String {
+        match terminal_session_id
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            Some(tid) => format!(
+                "[系统上下文] 当前 SSH 终端会话 ID: {tid}\n\
+                 调用 executeCommand 工具时,请将此 ID 原样作为 terminalSessionId 参数传入。\n\n\
+                 {message}"
+            ),
+            None => message,
+        }
+    }
+
     async fn emit(&self, mut event: AgentEvent) {
         event.sequence = self.seq.next();
         self.sink.on_event(event).await;
@@ -140,16 +161,23 @@ impl EventAgent {
         &self,
         user_id: &str,
         session_id: &str,
+        terminal_session_id: Option<&str>,
         message: String,
     ) -> anyhow::Result<String> {
+        // terminal_session_id 注入到消息前缀(对齐 Java AiCallNode 绑定 + PromptService 注入)
+        if let Some(tid) = terminal_session_id {
+            tracing::info!("[EventAgent:{}] terminal_session_id={}", self.agent_name, tid);
+        }
+        let full_message = Self::inject_terminal_context(message.clone(), terminal_session_id);
+
         let mut start_ev = AgentEvent::new(
             AgentEventKind::StepStart, &self.agent_name, user_id, session_id, 0,
         );
-        start_ev.input = Some(message.clone());
+        start_ev.input = Some(message.clone()); // 日志记原始消息
         self.emit(start_ev).await;
 
         let mut collected_text = String::new();
-        let mut stream = self.agent.runner(message).stream().await;
+        let mut stream = self.agent.runner(full_message).stream().await;
 
         while let Some(item) = stream.next().await {
             match item {
@@ -199,14 +227,21 @@ impl EventAgent {
 
 #[async_trait]
 impl DomainAgentRunner for EventAgent {
-    async fn run(&self, user_id: &str, session_id: &str, message: String) -> anyhow::Result<String> {
-        self.run_with_events(user_id, session_id, message).await
+    async fn run(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        terminal_session_id: Option<&str>,
+        message: String,
+    ) -> anyhow::Result<String> {
+        self.run_with_events(user_id, session_id, terminal_session_id, message).await
     }
 
     fn run_stream(
         &self,
         user_id: &str,
         session_id: &str,
+        terminal_session_id: Option<&str>,
         message: String,
     ) -> AgentEventStream {
         let agent = self.agent.clone();
@@ -215,24 +250,34 @@ impl DomainAgentRunner for EventAgent {
         let seq = self.seq.clone();
         let user_id = user_id.to_string();
         let session_id = session_id.to_string();
+        let terminal_session_id = terminal_session_id.map(|s| s.to_string());
 
         let (mut tx, rx) = futures::channel::mpsc::channel::<AgentEvent>(128);
 
         // spawn task:消费 rig stream,逐个 event 发 sink + 推 channel
         // sink 和 stream 两路并发事件,保证 LoggingSink/RecordingSink/BroadcastSink 全部能收到
         tokio::spawn(async move {
+            // terminal_session_id 注入到消息前缀(对齐 Java AiCallNode 绑定 + PromptService 注入)
+            if let Some(ref tid) = terminal_session_id {
+                tracing::info!("[EventAgent:{}] terminal_session_id={}", name, tid);
+            }
+            let full_message = Self::inject_terminal_context(
+                message.clone(),
+                terminal_session_id.as_deref(),
+            );
+
             // 1. StepStart → sink + tx
             let mut start = AgentEvent::new(
                 AgentEventKind::StepStart, &name, &user_id, &session_id, 0,
             );
-            start.input = Some(message.clone());
+            start.input = Some(message); // 日志记原始消息
             if !Self::push_event(&mut tx, &sink, &seq, start).await {
                 return; // 上层已 drop,中止
             }
 
             // 2. 消费 rig stream,每个 item 转 events,逐个发 sink + tx
             let mut collected_text = String::new();
-            let mut stream = agent.runner(message).stream().await;
+            let mut stream = agent.runner(full_message).stream().await;
 
             while let Some(item) = stream.next().await {
                 match item {

@@ -51,12 +51,13 @@ impl ParallelWorkflowRunner {
     }
 
     /// 执行并行 sub_agents,任一失败即返回 Err(带 partial output 便于排查)
-    async fn run_inner(&self, user_id: &str, session_id: &str, message: String) -> anyhow::Result<String> {
+    async fn run_inner(&self, user_id: &str, session_id: &str, terminal_session_id: Option<&str>, message: String) -> anyhow::Result<String> {
         let mut futs = FuturesUnordered::new();
         for (i, agent) in self.sub_agents.iter().enumerate() {
             let a = agent.clone();
             let msg = message.clone();
-            futs.push(async move { (i, a.run(user_id, session_id, msg).await) });
+            let tid = terminal_session_id.map(|s| s.to_string());
+            futs.push(async move { (i, a.run(user_id, session_id, tid.as_deref(), msg).await) });
         }
 
         let mut results: Vec<(usize, anyhow::Result<String>)> = Vec::new();
@@ -87,7 +88,7 @@ impl ParallelWorkflowRunner {
 
 #[async_trait]
 impl AgentRunner for ParallelWorkflowRunner {
-    async fn run(&self, user_id: &str, session_id: &str, message: String) -> anyhow::Result<String> {
+    async fn run(&self, user_id: &str, session_id: &str, terminal_session_id: Option<&str>, message: String) -> anyhow::Result<String> {
         tracing::info!("[Parallel:{}] start, {} agents", self.name, self.sub_agents.len());
 
         // WorkflowStart
@@ -97,7 +98,7 @@ impl AgentRunner for ParallelWorkflowRunner {
         start_ev.input = Some(message.clone());
         self.emit(start_ev).await;
 
-        let result = self.run_inner(user_id, session_id, message).await;
+        let result = self.run_inner(user_id, session_id, terminal_session_id, message).await;
 
         // WorkflowComplete(无论成功失败都发,error 字段填上)
         let mut end_ev = AgentEvent::new(
@@ -117,11 +118,13 @@ impl AgentRunner for ParallelWorkflowRunner {
         &self,
         user_id: &str,
         session_id: &str,
+        terminal_session_id: Option<&str>,
         message: String,
     ) -> AgentEventStream {
         let this = self.clone();
         let user_id = user_id.to_string();
         let session_id = session_id.to_string();
+        let terminal_session_id = terminal_session_id.map(|s| s.to_string());
         let (mut tx, rx) = futures::channel::mpsc::channel::<AgentEvent>(256);
 
         tokio::spawn(async move {
@@ -138,7 +141,7 @@ impl AgentRunner for ParallelWorkflowRunner {
             use futures::stream::FuturesUnordered;
             let mut stream_set = FuturesUnordered::new();
             for (i, agent) in this.sub_agents.iter().enumerate() {
-                let stream = agent.run_stream(&user_id, &session_id, message.clone());
+                let stream = agent.run_stream(&user_id, &session_id, terminal_session_id.as_deref(), message.clone());
                 stream_set.push(async move { (i, stream) });
             }
 

@@ -7,10 +7,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rig::providers::openai;
+use rig::tool::DynamicTool;
 
 use super::event::{AgentEventSink, CompositeSink, EventSequence, NoopSink, build_from_configs};
 use super::runner::AgentEntry;
 use super::matter::mcp::{McpClientFactory, McpClientRegistry, LocalToolRegistry};
+use super::matter::skills::SkillLoaderConfig;
 use crate::agent::service::armory::runner::AgentRegistry;
 use crate::agent::model::entity::armory_command::ArmoryCommandEntity;
 use crate::agent::model::valobj::agent_config::{AgentWorkflow, Module};
@@ -49,6 +51,11 @@ pub struct ArmoryDynamicContext {
     /// MCP 工具装配结果 — 由 ArmoryService 在责任链启动前 async 构建好注入
     /// ChatModelNode 和 AgentNode 在同步责任链里直接读取使用
     pub mcp_tools: Vec<McpToolBundle>,
+    /// 本地 MCP 工具(DynamicTool) — local 类型不走 rmcp,与 Skills 同走 dynamic_tools 通道
+    /// 由 ArmoryService.init_local_tools() 从 LocalToolRegistry 收集后注入
+    pub local_tools: Vec<DynamicTool>,
+    /// Skills 加载路径配置（resource 类型根目录）— factory 注入,AgentNode 读取
+    pub skill_loader_config: SkillLoaderConfig,
 }
 
 impl ArmoryDynamicContext {
@@ -62,6 +69,8 @@ impl ArmoryDynamicContext {
             event_sink: Arc::new(NoopSink),
             event_sequence: Arc::new(EventSequence::default()),
             mcp_tools: Vec::new(),
+            local_tools: Vec::new(),
+            skill_loader_config: SkillLoaderConfig::default(),
         }
     }
 
@@ -75,6 +84,18 @@ impl ArmoryDynamicContext {
     /// 注入预构建好的 MCP 工具 bundle
     pub fn with_mcp_tools(mut self, mcp_tools: Vec<McpToolBundle>) -> Self {
         self.mcp_tools = mcp_tools;
+        self
+    }
+
+    /// 注入本地 MCP 工具(local 类型 DynamicTool,不走 rmcp)
+    pub fn with_local_tools(mut self, local_tools: Vec<DynamicTool>) -> Self {
+        self.local_tools = local_tools;
+        self
+    }
+
+    /// 注入 Skills 加载路径配置（resource 类型根目录）
+    pub fn with_skill_loader_config(mut self, config: SkillLoaderConfig) -> Self {
+        self.skill_loader_config = config;
         self
     }
 
@@ -120,30 +141,38 @@ impl Default for ArmoryDynamicContext {
 /// - event_sink / event_sequence：事件通道（可选，未设置则用 NoopSink）
 /// - McpClientFactory：MCP 客户端工厂（支持 sse/stdio/local 三种传输）
 /// - McpClientRegistry：持有所有 MCP RunningService 防 drop
+/// - skill_loader_config：Skills 加载路径配置（resource 类型根目录，app 层注入）
 pub struct ArmoryFactory {
     node_registry: Arc<NodeRegistry<ArmoryCommandEntity, ArmoryDynamicContext, AiAgentRegisterVO>>,
     agent_registry: Arc<AgentRegistry>,
     event_sink: Arc<dyn AgentEventSink>,
     event_sequence: Arc<EventSequence>,
+    /// 本地工具注册表 — local 类型 MCP 工具(进程内 DynamicTool)
+    /// app 层在装配 agent 前调用 register() 注册,ArmoryService.init_local_tools() 收集
+    local_registry: Arc<LocalToolRegistry>,
     /// MCP 客户端工厂 — 根据配置选择 sse/stdio/local 传输
     mcp_factory: Arc<McpClientFactory>,
     /// MCP 客户端注册表 — 持有所有 RunningService 防 drop
     /// 生命周期 = ArmoryFactory 生命周期 = App 生命周期
     mcp_registry: Arc<McpClientRegistry>,
+    /// Skills 加载路径配置 — resource 类型根目录(Java classpath 的 Rust 替代)
+    skill_loader_config: SkillLoaderConfig,
 }
 
 impl ArmoryFactory {
     pub fn new() -> Self {
         let local_registry = Arc::new(LocalToolRegistry::new());
-        let mcp_factory = Arc::new(McpClientFactory::new(local_registry));
+        let mcp_factory = Arc::new(McpClientFactory::new(local_registry.clone()));
         let mcp_registry = Arc::new(McpClientRegistry::new());
         Self {
             node_registry: Arc::new(NodeRegistry::new()),
             agent_registry: Arc::new(AgentRegistry::new()),
             event_sink: Arc::new(NoopSink),
             event_sequence: Arc::new(EventSequence::default()),
+            local_registry,
             mcp_factory,
             mcp_registry,
+            skill_loader_config: SkillLoaderConfig::default(),
         }
     }
 
@@ -152,6 +181,13 @@ impl ArmoryFactory {
         self.event_sink = sink;
         // 每次注入新 sink 时重置序列号,避免跨装配会话序号混淆
         self.event_sequence = Arc::new(EventSequence::default());
+        self
+    }
+
+    /// 注入 Skills 加载路径配置(resource 类型根目录)
+    /// 应在 init_nodes / accept_armory_agents 之前调用
+    pub fn with_skill_loader_config(mut self, config: SkillLoaderConfig) -> Self {
+        self.skill_loader_config = config;
         self
     }
 
@@ -177,6 +213,7 @@ impl ArmoryFactory {
 
         ArmoryDynamicContext::new()
             .with_event_sink(sink, self.event_sequence.clone())
+            .with_skill_loader_config(self.skill_loader_config.clone())
     }
 
     /// 初始化责任链节点并注册到 NodeRegistry
@@ -219,9 +256,19 @@ impl ArmoryFactory {
         &self.mcp_factory
     }
 
+    /// 获取本地工具注册表(供 app 层在装配 agent 前注册 local 工具)
+    pub fn local_tool_registry(&self) -> &Arc<LocalToolRegistry> {
+        &self.local_registry
+    }
+
     /// 获取 MCP 客户端注册表（持有所有 RunningService 防 drop）
     pub fn mcp_registry(&self) -> &Arc<McpClientRegistry> {
         &self.mcp_registry
+    }
+
+    /// 获取 Skills 加载路径配置（供装配链路读取）
+    pub fn skill_loader_config(&self) -> &SkillLoaderConfig {
+        &self.skill_loader_config
     }
 }
 

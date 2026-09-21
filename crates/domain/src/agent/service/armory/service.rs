@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 
+use rig::tool::DynamicTool;
+
 use crate::agent::model::entity::armory_command::ArmoryCommandEntity;
 use crate::agent::model::valobj::agent_config::AgentConfig;
 use crate::agent::service::armory::factory::{ArmoryDynamicContext, ArmoryFactory};
@@ -32,14 +34,18 @@ impl ArmoryService {
             let agent_id = cfg.agent.agent_id.clone();
             tracing::info!("开始装配 agent: id={}, name={}", agent_id, cfg.agent.agent_name);
 
-            // === Step 1: MCP 工具预装配 (async) ===
+            // === Step 1: MCP 工具预装配 (async,仅 sse/stdio) ===
             let mcp_tools = self.init_mcp_tools(&cfg).await?;
 
-            // === Step 2: 创建命令 + 上下文（注入预构建好的 MCP 工具） ===
+            // === Step 1.5: 本地工具收集(local 类型 DynamicTool,进程内) ===
+            let local_tools = self.init_local_tools(&cfg);
+
+            // === Step 2: 创建命令 + 上下文（注入预构建好的 MCP + local 工具） ===
             let cmd = ArmoryCommandEntity::new(cfg);
             let ctx: ArmoryDynamicContext = self.factory
                 .create_context(&cmd.config.module)
-                .with_mcp_tools(mcp_tools);
+                .with_mcp_tools(mcp_tools)
+                .with_local_tools(local_tools);
 
             // === Step 3: 从 NodeRegistry 拿 RootNode，启动同步责任链 ===
             let root_node = self.factory.node_registry().get("rootNode")
@@ -71,7 +77,16 @@ impl ArmoryService {
         let mut all_bundles: Vec<crate::agent::service::armory::factory::McpToolBundle> = Vec::new();
 
         for tool_mcp in tool_mcp_list {
-            // 1. 选择传输实现（sse / stdio / local）
+            // local 类型不走 rmcp,跳过(由 init_local_tools 单独收集为 DynamicTool)
+            if tool_mcp.local.is_some() {
+                tracing::debug!(
+                    "local 类型 MCP 条目跳过 rmcp 通道: name={}",
+                    tool_mcp.local.as_ref().unwrap().name
+                );
+                continue;
+            }
+
+            // 1. 选择传输实现（sse / stdio）
             let create_service = mcp_factory.select(tool_mcp)?;
 
             // 2. 调用 build_tool_callbacks — async 连接 + 握手 + list_tools
@@ -81,7 +96,6 @@ impl ArmoryService {
                         "MCP 工具装配成功: name={}, 发现 {} 个工具",
                         tool_mcp.sse.as_ref().map(|s| s.name.as_str())
                             .or_else(|| tool_mcp.stdio.as_ref().map(|s| s.name.as_str()))
-                            .or_else(|| tool_mcp.local.as_ref().map(|l| l.name.as_str()))
                             .unwrap_or("unknown"),
                         tools.len()
                     );
@@ -105,6 +119,43 @@ impl ArmoryService {
         }
 
         Ok(all_bundles)
+    }
+
+    /// 收集 local 类型 MCP 工具为 DynamicTool（进程内,不走 rmcp 传输）
+    ///
+    /// 遍历 yml tool-mcp-list 中 local 条目,按 name 从 LocalToolRegistry
+    /// clone 一份 DynamicTool。工具未注册时打 warn 跳过,不影响其余装配。
+    fn init_local_tools(&self, cfg: &AgentConfig) -> Vec<DynamicTool> {
+        let tool_mcp_list = &cfg.module.chat_model.tool_mcp_list;
+        if tool_mcp_list.is_empty() {
+            return Vec::new();
+        }
+
+        let registry = self.factory.local_tool_registry();
+        let mut tools: Vec<DynamicTool> = Vec::new();
+
+        for tool_mcp in tool_mcp_list {
+            if let Some(local) = tool_mcp.local.as_ref() {
+                match registry.build(&local.name) {
+                    Some(tool) => {
+                        tracing::info!("local 工具装配成功: name={}", local.name);
+                        tools.push(tool);
+                    }
+                    None => {
+                        tracing::warn!(
+                            "local 工具 '{}' 未注册,请在 app 启动阶段调用 LocalToolRegistry.register()",
+                            local.name
+                        );
+                    }
+                }
+            }
+        }
+
+        if !tools.is_empty() {
+            tracing::info!("local 工具汇总: 共装配 {} 个本地工具", tools.len());
+        }
+
+        tools
     }
 
     pub fn factory(&self) -> &Arc<ArmoryFactory> {

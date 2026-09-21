@@ -18,10 +18,11 @@ config:
       model: qwen3.7-flash
       tool-mcp-list:
         - sse:
-            name: baidu-search
-            base-uri: http://appbuilder.baidu.com/v2/ai_search/mcp/
-            sse-endpoint: sse?api_key=${AISSH_QIANFAN_MCP_TOKEN}
-            request-timeout: 5000
+            name: qianfan-web-search
+            base-uri: https://qianfan.baidubce.com/v2/tools/web-search/mcp
+            request-timeout: 15000
+            headers:
+              Authorization: "Bearer ${AISSH_QIANFAN_MCP_TOKEN}"
       tool-skills-list: []
     agents:
       - name: coder

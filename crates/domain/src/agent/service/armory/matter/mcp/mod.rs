@@ -14,6 +14,7 @@ pub mod client;
 pub mod factory;
 pub mod local;
 pub mod registry;
+pub mod server;
 pub mod sse;
 pub mod sse_legacy;
 pub mod stdio;

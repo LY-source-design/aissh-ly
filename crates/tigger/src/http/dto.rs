@@ -26,7 +26,8 @@ pub struct ChatRequest {
     pub session_id: Option<String>,
     /// 用户消息
     pub message: String,
-    /// SSH 终端会话 id（预留，暂未使用）
+    /// SSH 终端会话 id（对齐 Java ChatRequestDTO.terminalSessionId）
+    /// 从 HTTP 请求传入,经 AgentRunner → EventAgent 透传到 agent 执行层
     #[serde(rename = "terminalSessionId")]
     pub terminal_session_id: Option<String>,
 }
@@ -95,4 +96,134 @@ pub struct ChatResponse {
     pub content: String,
     #[serde(rename = "sessionId")]
     pub session_id: String,
+}
+
+// ============================================================================
+// SSH 连接管理 DTO（对齐 Java SshConnectionRequestDTO / SshConnectionResponseDTO）
+// ============================================================================
+
+/// SSH 连接请求 DTO（创建/更新共用，字段均可空——校验由实体 validate 负责）
+#[derive(Debug, Deserialize)]
+pub struct SshConnectionRequest {
+    #[serde(rename = "connectionId")]
+    pub connection_id: Option<String>,
+    #[serde(rename = "connectionName")]
+    pub connection_name: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<i32>,
+    pub username: Option<String>,
+    #[serde(rename = "authType")]
+    pub auth_type: Option<i32>,
+    pub password: Option<String>,
+    #[serde(rename = "privateKey")]
+    pub private_key: Option<String>,
+    #[serde(rename = "userId")]
+    pub user_id: Option<String>,
+    #[serde(rename = "connectTimeout")]
+    pub connect_timeout: Option<i32>,
+    #[serde(rename = "keepaliveInterval")]
+    pub keepalive_interval: Option<i32>,
+    #[serde(rename = "startupCommand")]
+    pub startup_command: Option<String>,
+    pub compression: Option<bool>,
+    #[serde(rename = "strictHostKeyCheck")]
+    pub strict_host_key_check: Option<bool>,
+}
+
+/// SSH 连接响应 DTO
+#[derive(Debug, Serialize)]
+pub struct SshConnectionResponse {
+    #[serde(rename = "connectionId")]
+    pub connection_id: String,
+    #[serde(rename = "connectionName")]
+    pub connection_name: String,
+    pub host: String,
+    pub port: i32,
+    pub username: String,
+    #[serde(rename = "authType")]
+    pub auth_type: i32,
+    pub status: i32,
+    pub encrypted: i32,
+    #[serde(rename = "userId")]
+    pub user_id: String,
+    #[serde(rename = "createdAt", skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(rename = "updatedAt", skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+// ============================================================================
+// SSH 终端操作 DTO（对齐 Java Terminal*DTO）
+// ============================================================================
+
+/// 打开终端请求
+#[derive(Debug, Deserialize)]
+pub struct TerminalOpenRequest {
+    #[serde(rename = "connectionId")]
+    pub connection_id: String,
+    pub cols: Option<u32>,
+    pub rows: Option<u32>,
+}
+
+/// 打开终端响应
+#[derive(Debug, Serialize)]
+pub struct TerminalOpenResponse {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    #[serde(rename = "connectionId")]
+    pub connection_id: String,
+    #[serde(rename = "initialOutput")]
+    pub initial_output: String,
+}
+
+/// 执行命令请求
+#[derive(Debug, Deserialize)]
+pub struct TerminalExecRequest {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    pub command: String,
+}
+
+/// 执行命令响应
+#[derive(Debug, Serialize)]
+pub struct TerminalExecResponse {
+    pub output: String,
+}
+
+/// 写入终端请求
+#[derive(Debug, Deserialize)]
+pub struct TerminalWriteRequest {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    pub input: String,
+}
+
+/// 读取终端响应
+#[derive(Debug, Serialize)]
+pub struct TerminalReadResponse {
+    pub output: String,
+}
+
+/// 调整终端大小请求
+#[derive(Debug, Deserialize)]
+pub struct TerminalResizeRequest {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    pub cols: u32,
+    pub rows: u32,
+}
+
+// ============================================================================
+// 无数据成功响应（对齐 Java Response<Void>）
+// ============================================================================
+
+impl ApiResponse<()> {
+    /// 无 data 字段的成功响应（data=None，不会被序列化）
+    pub fn ok_void(info: impl Into<String>) -> Self {
+        Self {
+            code: "0000".into(),
+            info: info.into(),
+            data: None,
+        }
+    }
 }

@@ -53,8 +53,6 @@ impl MultiThreadStrategyRouter<ArmoryCommandEntity, ArmoryDynamicContext, AiAgen
         ctx: ArmoryDynamicContext,
     ) -> AiAgentRegisterVO {
         tracing::info!("Ai Agent 装配操作 - ChatModelNode");
-        // matter::mcp 模块尚未实现,暂时跳过 MCP 工具装配
-        tracing::info!("ChatModelNode: matter::mcp 模块未实现,跳过 MCP 工具装配");
         self.router(_cmd, ctx)
     }
 }

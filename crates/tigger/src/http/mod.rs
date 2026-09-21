@@ -2,13 +2,22 @@
 
 pub mod agent_controller;
 pub mod dto;
+pub mod ssh_controller;
 
 use axum::Router;
-use agent_controller::{AppState, agent_routes};
+use tower_http::cors::CorsLayer;
+use agent_controller::AppState;
+use agent_controller::agent_routes;
+use ssh_controller::ssh_routes;
 
-/// 创建完整 HTTP 路由（agent_routes 已自带 /api/v1 前缀）
+/// 创建完整 HTTP 路由（各 *_routes 已自带 /api/v1 前缀）
+///
+/// 注入 CorsLayer::very_permissive，对齐 Java 侧 @CrossOrigin(origins = "*")，
+/// 允许 Tauri dev webview（origin http://localhost:1420）跨域访问 http://localhost:8080
 pub fn router(state: AppState) -> Router {
     Router::new()
         .merge(agent_routes())
+        .merge(ssh_routes())
+        .layer(CorsLayer::very_permissive())
         .with_state(state)
 }

@@ -8,3 +8,24 @@ domain = { path = "../domain" }
 serde = { workspace = true }
 serde_yaml = { workspace = true }
 tracing = { workspace = true }
+
+# SSH 客户端(russh) 与密钥解析
+russh = { workspace = true }
+ssh-key = { workspace = true }
+
+# 本地数据库(SQLite)
+rusqlite = { workspace = true }
+
+# 凭据加密(AES-256-GCM)
+aes-gcm = { workspace = true }
+
+# Base64(密文 IV+CT 编码)
+base64 = { version = "0.22", features = ["std"] }
+
+tokio = { workspace = true, features = ["sync"] }
+parking_lot = { workspace = true }
+anyhow = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+
+# async_trait：让 domain 端口 trait 能在 impl 中使用 async fn
+async-trait = { workspace = true }
