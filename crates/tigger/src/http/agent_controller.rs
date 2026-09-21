@@ -1,0 +1,217 @@
+//! agent_controller — HTTP handler，直接调 domain 的 AgentRunner
+//!
+//! 4 个接口：
+//!   GET  /api/v1/query_ai_agent_config_list   — 已注册 agent 列表
+//!   POST /api/v1/create_session                — 创建会话（UUID）
+//!   POST /api/v1/chat                          — 非流式对话
+//!   POST /api/v1/chat_stream                   — SSE 流式对话
+//!
+//! SSE event 路由规则（按 AgentEvent.kind）：
+//!   "token"  ← StreamChunk（流式输出的每个 chunk）
+//!   "done"   ← StepComplete（完成时取 event.output 作最终结果）
+//!   "error"  ← Error
+//!   "sink"   ← 其他所有（StepStart, ToolCall, ToolResult, WorkflowStart, WorkflowComplete, CompletionCall）
+
+use std::sync::Arc;
+
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse,
+    },
+    routing::{get, post},
+    Json, Router,
+};
+use domain::agent::{AgentEvent, AgentEventKind, AgentRegistry, ArmoryFactory};
+use futures::StreamExt;
+
+use crate::http::dto::*;
+
+// ============================================================================
+// AppState — axum 注入的全局共享状态
+// ============================================================================
+
+/// HTTP 层共享状态（main.rs 装配完成后注入）
+#[derive(Clone)]
+pub struct AppState {
+    pub registry: Arc<AgentRegistry>,
+    /// 持有 ArmoryFactory 生命周期 = 应用生命周期
+    /// 关键:ArmoryFactory 内部持有 McpClientRegistry → 持有所有 MCP RunningService
+    pub _factory: Arc<ArmoryFactory>,
+}
+
+// ============================================================================
+// 路由组装
+// ============================================================================
+
+/// 创建 agent 相关路由（带 /api/v1 前缀）
+pub fn agent_routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/query_ai_agent_config_list", get(query_agent_list))
+        .route("/api/v1/create_session", post(create_session))
+        .route("/api/v1/chat", post(chat))
+        .route("/api/v1/chat_stream", post(chat_stream))
+}
+
+// ============================================================================
+// 1. 查询已注册 agent 列表
+// ============================================================================
+
+async fn query_agent_list(
+    State(state): State<AppState>,
+) -> Json<ApiResponse<Vec<AiAgentConfigResponse>>> {
+    let list: Vec<AiAgentConfigResponse> = state
+        .registry
+        .list_all()
+        .into_iter()
+        .map(|(_id, vo)| AiAgentConfigResponse {
+            agent_id: vo.agent_id.clone(),
+            agent_name: vo.agent_name.clone(),
+            agent_desc: vo.agent_desc.clone(),
+        })
+        .collect();
+    Json(ApiResponse::ok(list))
+}
+
+// ============================================================================
+// 2. 创建会话（生成 UUID，暂不持久化）
+// ============================================================================
+
+async fn create_session(
+    State(_state): State<AppState>,
+    Json(_req): Json<CreateSessionRequest>,
+) -> Json<ApiResponse<CreateSessionResponse>> {
+    let session_id = uuid::Uuid::new_v4().to_string();
+    Json(ApiResponse::ok(CreateSessionResponse { session_id }))
+}
+
+// ============================================================================
+// 3. 非流式对话 — 直接调 runner.run() 等完整结果
+// ============================================================================
+
+async fn chat(
+    State(state): State<AppState>,
+    Json(req): Json<ChatRequest>,
+) -> impl IntoResponse {
+    let session_id = req
+        .session_id
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    // 1. 从 registry 找 agent
+    let vo = match state.registry.get(&req.agent_id) {
+        Some(vo) => vo,
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(ApiResponse::<ChatResponse>::err(
+                    "404",
+                    format!("agent '{}' 未注册", req.agent_id),
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    // 2. 调非流式 run() 等完整 String
+    match vo
+        .runner
+        .run(&req.user_id, &session_id, req.message)
+        .await
+    {
+        Ok(content) => Json(ApiResponse::ok(ChatResponse { content, session_id })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<ChatResponse>::err("UN_ERROR", e.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+// ============================================================================
+// 4. SSE 流式对话
+//
+//    AgentRunner.run_stream() 返回 AgentEventStream（Item = AgentEvent）
+//    我们根据 AgentEvent.kind 把每个事件映射为对应的 SSE event name：
+//      StreamChunk    → "token" (前端主窗口显示)
+//      StepComplete   → "done" (带最终 output)
+//      Error          → "error"
+//      其他所有 kind  → "sink" (前端副窗口显示完整事件)
+// ============================================================================
+
+async fn chat_stream(
+    State(state): State<AppState>,
+    Json(req): Json<ChatRequest>,
+) -> impl IntoResponse {
+    let session_id = req
+        .session_id
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    // 1. 从 registry 找 agent
+    let vo = match state.registry.get(&req.agent_id) {
+        Some(vo) => vo,
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(ApiResponse::<()>::err(
+                    "404",
+                    format!("agent '{}' 未注册", req.agent_id),
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    // 2. runner stream: AgentEvent → 按 kind 路由到 SSE event name
+    let sid_for_filter = session_id.clone();
+    let event_stream = vo.runner.run_stream(&req.user_id, &session_id, req.message);
+    let sse_event_stream = event_stream
+        .filter_map(move |ev: AgentEvent| {
+            let sid = sid_for_filter.clone();
+            async move {
+                if ev.session_id != sid {
+                    return None;
+                }
+                // 根据 kind 决定 SSE event name
+                let (event_name, data) = match &ev.kind {
+                    AgentEventKind::StreamChunk => {
+                        let json = serde_json::json!({
+                            "agent_name": ev.agent_name,
+                            "content": ev.content.as_deref().unwrap_or(""),
+                        });
+                        ("token", serde_json::to_string(&json).unwrap_or_default())
+                    }
+                    AgentEventKind::StepComplete => {
+                        let json = serde_json::json!({
+                            "agent_name": ev.agent_name,
+                            "final_output": ev.output.as_deref().unwrap_or(""),
+                        });
+                        ("done", serde_json::to_string(&json).unwrap_or_default())
+                    }
+                    AgentEventKind::Error => {
+                        let json = serde_json::json!({
+                            "agent_name": ev.agent_name,
+                            "error": ev.error.as_deref().unwrap_or("unknown"),
+                        });
+                        ("error", serde_json::to_string(&json).unwrap_or_default())
+                    }
+                    // 其他所有 kind（StepStart, ToolCall, ToolResult, WorkflowStart, WorkflowComplete, CompletionCall）
+                    // 统一走 "sink" event
+                    _ => {
+                        let json = serde_json::to_string(&ev).unwrap_or_else(|e| format!(r#"{{"kind":"error","msg":"{}"}}"#, e));
+                        ("sink", json)
+                    }
+                };
+                Some(Ok::<_, std::convert::Infallible>(
+                    Event::default().event(event_name).data(data),
+                ))
+            }
+        });
+
+    Sse::new(sse_event_stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
