@@ -1,14 +1,14 @@
 // http：HTTP 路由和 handler
 
-use axum::{routing::get, Router};
+pub mod agent_controller;
+pub mod dto;
 
-/// 创建 HTTP 路由
-pub fn router() -> Router {
+use axum::Router;
+use agent_controller::{AppState, agent_routes};
+
+/// 创建完整 HTTP 路由（agent_routes 已自带 /api/v1 前缀）
+pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/hello", get(hello))
-}
-
-/// Hello 测试接口
-async fn hello() -> &'static str {
-    "Hello from tigger!"
+        .merge(agent_routes())
+        .with_state(state)
 }

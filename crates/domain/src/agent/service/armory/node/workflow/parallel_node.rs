@@ -112,10 +112,7 @@ impl AgentRunner for ParallelWorkflowRunner {
         result
     }
 
-    /// 流式入口(退化版):
-    /// spawn task 调 run_inner,头尾发 WorkflowStart/Complete 到 sink + tx
-    /// 注:当前只产出头尾事件,sub_agent 的 chunk 走各自 EventAgent 的 sink 路径
-    /// 真流式串联(用 FuturesUnordered merge 多个 sub_agent.run_stream)后续优化
+    /// 真流式并行:FuturesUnordered merge 所有 sub_agent.run_stream 的事件
     fn run_stream(
         &self,
         user_id: &str,
@@ -125,10 +122,10 @@ impl AgentRunner for ParallelWorkflowRunner {
         let this = self.clone();
         let user_id = user_id.to_string();
         let session_id = session_id.to_string();
-        let (mut tx, rx) = futures::channel::mpsc::channel::<AgentEvent>(8);
+        let (mut tx, rx) = futures::channel::mpsc::channel::<AgentEvent>(256);
 
         tokio::spawn(async move {
-            // WorkflowStart
+            // 1. WorkflowStart
             let mut start = AgentEvent::new(
                 AgentEventKind::WorkflowStart, &this.name, &user_id, &session_id, 0,
             );
@@ -137,16 +134,54 @@ impl AgentRunner for ParallelWorkflowRunner {
             this.sink.on_event(start.clone()).await;
             if tx.send(start).await.is_err() { return; }
 
-            // 调 run_inner(内部用 FuturesUnordered 并发跑 sub_agent,sub_agent 各自 EventAgent 会发 sink)
-            let result = this.run_inner(&user_id, &session_id, message).await;
+            // 2. FuturesUnordered merge 所有 sub_agent 的 stream
+            use futures::stream::FuturesUnordered;
+            let mut stream_set = FuturesUnordered::new();
+            for (i, agent) in this.sub_agents.iter().enumerate() {
+                let stream = agent.run_stream(&user_id, &session_id, message.clone());
+                stream_set.push(async move { (i, stream) });
+            }
 
-            // WorkflowComplete
+            // 逐个 sub_agent 消费其 run_stream,所有事件 forward
+            let mut outputs: Vec<(usize, String)> = Vec::new();
+            let mut first_error: Option<String> = None;
+            let mut started = std::collections::HashSet::new();
+
+            while let Some((idx, sub_stream)) = stream_set.next().await {
+                // 记录已开始的 sub_agent,防止重复
+                if !started.insert(idx) { continue; }
+
+                let mut sub_stream = Box::pin(sub_stream);
+                while let Some(ev) = sub_stream.next().await {
+                    if tx.send(ev.clone()).await.is_err() { return; }
+
+                    // 跟踪 StepComplete 用来收集最终 output
+                    if let AgentEventKind::StepComplete = &ev.kind {
+                        if let Some(output) = &ev.output {
+                            outputs.push((idx, output.clone()));
+                        }
+                    }
+                    if let AgentEventKind::Error = &ev.kind {
+                        if first_error.is_none() {
+                            first_error = ev.error.clone();
+                        }
+                    }
+                }
+            }
+
+            // 3. WorkflowComplete — 聚合所有 sub_agent output
+            outputs.sort_by_key(|(i, _)| *i);
+            let joined = outputs.iter()
+                .map(|(i, o)| format!("[Agent {}]\n{}", i, o))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+
             let mut end = AgentEvent::new(
                 AgentEventKind::WorkflowComplete, &this.name, &user_id, &session_id, 0,
             );
-            match &result {
-                Ok(o)  => end.output = Some(o.clone()),
-                Err(e) => end.error  = Some(e.to_string()),
+            match first_error {
+                Some(e) => end.error = Some(format!("parallel sub-agent failed: {}\npartial:\n{}", e, joined)),
+                None    => end.output = Some(joined),
             }
             end.sequence = this.seq.next();
             this.sink.on_event(end.clone()).await;

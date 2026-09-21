@@ -37,7 +37,7 @@ fn load_yml(name: &str) -> domain::agent::model::valobj::agent_config::AgentConf
 }
 
 /// 装配 + 返回 (factory, shared_recording_sink)
-fn assemble_with_sink(config: domain::agent::model::valobj::agent_config::AgentConfig)
+async fn assemble_with_sink(config: domain::agent::model::valobj::agent_config::AgentConfig)
     -> (Arc<ArmoryFactory>, Arc<RecordingSink>)
 {
     let recording = Arc::new(RecordingSink::new());
@@ -45,7 +45,7 @@ fn assemble_with_sink(config: domain::agent::model::valobj::agent_config::AgentC
     factory.init_nodes();
 
     let service = ArmoryService::new(factory.clone());
-    service.accept_armory_agents(vec![config]).expect("装配失败");
+    service.accept_armory_agents(vec![config]).await.expect("装配失败");
 
     (factory, recording)
 }
@@ -120,7 +120,7 @@ async fn test_sequential_sink() {
     let config = load_yml("sequential-blog-workflow.yml");
     let agent_id = config.agent.agent_id.clone();
 
-    let (factory, recording) = assemble_with_sink(config);
+    let (factory, recording) = assemble_with_sink(config).await;
 
     let output = run(&factory, &agent_id, "写一篇关于 Rust Tokio 的博客").await;
     tracing::info!("output ({} 字): {}", output.len(), &output[..output.len().min(100)]);
@@ -152,7 +152,7 @@ async fn test_loop_sink() {
     let config = load_yml("loop-code-workflow.yml");
     let agent_id = config.agent.agent_id.clone();
 
-    let (factory, recording) = assemble_with_sink(config);
+    let (factory, recording) = assemble_with_sink(config).await;
 
     let output = run(
         &factory,
@@ -184,7 +184,7 @@ async fn test_parallel_sink() {
     let config = load_yml("parallel-blog-workflow.yml");
     let agent_id = config.agent.agent_id.clone();
 
-    let (factory, recording) = assemble_with_sink(config);
+    let (factory, recording) = assemble_with_sink(config).await;
 
     let output = run(&factory, &agent_id, "写一篇关于 Rust 所有权的博客").await;
     tracing::info!("output ({} 字)", output.len());

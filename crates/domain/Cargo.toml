@@ -19,6 +19,8 @@ rig = { workspace = true }
 rmcp = { workspace = true }
 http = { workspace = true }
 parking_lot = { workspace = true }
+reqwest = { workspace = true }
+sse-stream = { workspace = true }
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }

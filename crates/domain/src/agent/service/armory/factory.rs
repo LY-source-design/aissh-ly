@@ -10,6 +10,7 @@ use rig::providers::openai;
 
 use super::event::{AgentEventSink, CompositeSink, EventSequence, NoopSink, build_from_configs};
 use super::runner::AgentEntry;
+use super::matter::mcp::{McpClientFactory, McpClientRegistry, LocalToolRegistry};
 use crate::agent::service::armory::runner::AgentRegistry;
 use crate::agent::model::entity::armory_command::ArmoryCommandEntity;
 use crate::agent::model::valobj::agent_config::{AgentWorkflow, Module};
@@ -17,25 +18,12 @@ use crate::agent::model::valobj::agent_register::AiAgentRegisterVO;
 use crate::framework::chain_of_responsibility::NodeRegistry;
 
 // ============================================================================
-// MCP 占位类型 — 当 matter/mcp 模块未实现时使用
-// 后续 matter::mcp 实现好后直接替换掉即可
+// MCP 工具装配结果类型 — 放入 ArmoryDynamicContext.mcp_tools
 // ============================================================================
 
-/// MCP 客户端工厂占位（matter 模块未实现时的 stub）
-#[derive(Default, Clone)]
-pub struct McpClientFactoryStub;
-impl McpClientFactoryStub {
-    pub fn new() -> Self { Self }
-}
-
-/// MCP 客户端注册表占位（matter 模块未实现时的 stub）
-#[derive(Default, Clone)]
-pub struct McpClientRegistryStub;
-impl McpClientRegistryStub {
-    pub fn new() -> Self { Self }
-    pub fn len(&self) -> usize { 0 }
-    pub fn is_empty(&self) -> bool { true }
-}
+/// 单个 MCP 服务器装配结果：工具列表 + ServerSink(Peer<RoleClient>)
+/// ServerSink 用于后续 call_tool 调用，McpClientRegistry 持有 RunningService 防 drop
+pub type McpToolBundle = (Vec<rmcp::model::Tool>, rmcp::service::ServerSink);
 
 // ============================================================================
 // Agent 装配动态上下文
@@ -58,6 +46,9 @@ pub struct ArmoryDynamicContext {
     pub event_sink: Arc<dyn AgentEventSink>,
     /// 全局事件序列号生成器
     pub event_sequence: Arc<EventSequence>,
+    /// MCP 工具装配结果 — 由 ArmoryService 在责任链启动前 async 构建好注入
+    /// ChatModelNode 和 AgentNode 在同步责任链里直接读取使用
+    pub mcp_tools: Vec<McpToolBundle>,
 }
 
 impl ArmoryDynamicContext {
@@ -70,6 +61,7 @@ impl ArmoryDynamicContext {
             data_objects: HashMap::new(),
             event_sink: Arc::new(NoopSink),
             event_sequence: Arc::new(EventSequence::default()),
+            mcp_tools: Vec::new(),
         }
     }
 
@@ -77,6 +69,12 @@ impl ArmoryDynamicContext {
     pub fn with_event_sink(mut self, sink: Arc<dyn AgentEventSink>, seq: Arc<EventSequence>) -> Self {
         self.event_sink = sink;
         self.event_sequence = seq;
+        self
+    }
+
+    /// 注入预构建好的 MCP 工具 bundle
+    pub fn with_mcp_tools(mut self, mcp_tools: Vec<McpToolBundle>) -> Self {
+        self.mcp_tools = mcp_tools;
         self
     }
 
@@ -120,20 +118,32 @@ impl Default for ArmoryDynamicContext {
 /// - NodeRegistry：责任链节点注册表（避免循环引用）
 /// - AgentRegistry：装配完成的 Agent 注册表
 /// - event_sink / event_sequence：事件通道（可选，未设置则用 NoopSink）
+/// - McpClientFactory：MCP 客户端工厂（支持 sse/stdio/local 三种传输）
+/// - McpClientRegistry：持有所有 MCP RunningService 防 drop
 pub struct ArmoryFactory {
     node_registry: Arc<NodeRegistry<ArmoryCommandEntity, ArmoryDynamicContext, AiAgentRegisterVO>>,
     agent_registry: Arc<AgentRegistry>,
     event_sink: Arc<dyn AgentEventSink>,
     event_sequence: Arc<EventSequence>,
+    /// MCP 客户端工厂 — 根据配置选择 sse/stdio/local 传输
+    mcp_factory: Arc<McpClientFactory>,
+    /// MCP 客户端注册表 — 持有所有 RunningService 防 drop
+    /// 生命周期 = ArmoryFactory 生命周期 = App 生命周期
+    mcp_registry: Arc<McpClientRegistry>,
 }
 
 impl ArmoryFactory {
     pub fn new() -> Self {
+        let local_registry = Arc::new(LocalToolRegistry::new());
+        let mcp_factory = Arc::new(McpClientFactory::new(local_registry));
+        let mcp_registry = Arc::new(McpClientRegistry::new());
         Self {
             node_registry: Arc::new(NodeRegistry::new()),
             agent_registry: Arc::new(AgentRegistry::new()),
             event_sink: Arc::new(NoopSink),
             event_sequence: Arc::new(EventSequence::default()),
+            mcp_factory,
+            mcp_registry,
         }
     }
 
@@ -145,7 +155,7 @@ impl ArmoryFactory {
         self
     }
 
-    /// 创建带事件通道的 DynamicContext
+    /// 创建带事件通道的 DynamicContext（不含 MCP tools，需后续注入）
     ///
     /// 事件通道来源(优先级从高到低):
     /// 1. module.sinks(yml 配置,module 级,所有 agent + workflow 共享)
@@ -204,10 +214,14 @@ impl ArmoryFactory {
         &self.agent_registry
     }
 
-    /// MCP 占位方法 — matter::mcp 模块未实现时返回空 stub
-    #[allow(dead_code)]
-    pub fn mcp_registry(&self) -> &McpClientRegistryStub {
-        &McpClientRegistryStub
+    /// 获取 MCP 客户端工厂（供 ArmoryService 异步装配 MCP 使用）
+    pub fn mcp_factory(&self) -> &Arc<McpClientFactory> {
+        &self.mcp_factory
+    }
+
+    /// 获取 MCP 客户端注册表（持有所有 RunningService 防 drop）
+    pub fn mcp_registry(&self) -> &Arc<McpClientRegistry> {
+        &self.mcp_registry
     }
 }
 

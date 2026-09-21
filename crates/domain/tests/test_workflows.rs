@@ -37,12 +37,12 @@ fn load_yml(name: &str) -> domain::agent::model::valobj::agent_config::AgentConf
     wrapper.config
 }
 
-fn assemble(config: domain::agent::model::valobj::agent_config::AgentConfig) -> Arc<ArmoryFactory> {
+async fn assemble(config: domain::agent::model::valobj::agent_config::AgentConfig) -> Arc<ArmoryFactory> {
     let factory = Arc::new(ArmoryFactory::new());
     factory.init_nodes();
 
     let service = ArmoryService::new(factory.clone());
-    service.accept_armory_agents(vec![config]).expect("装配失败");
+    service.accept_armory_agents(vec![config]).await.expect("装配失败");
 
     let registry = factory.agent_registry();
     assert!(!registry.is_empty(), "装配后 AgentRegistry 不应为空");
@@ -76,7 +76,7 @@ async fn test_sequential_blog_workflow() {
     let config = load_yml("sequential-blog-workflow.yml");
     let agent_id = config.agent.agent_id.clone();
 
-    let factory = assemble(config);
+    let factory = assemble(config).await;
     let output = run_once(&factory, &agent_id, "请写一篇关于 Rust 异步编程的博客").await;
 
     tracing::info!("=== Sequential 输出总览 ===");
@@ -101,7 +101,7 @@ async fn test_loop_code_workflow() {
     let config = load_yml("loop-code-workflow.yml");
     let agent_id = config.agent.agent_id.clone();
 
-    let factory = assemble(config);
+    let factory = assemble(config).await;
     let output = run_once(
         &factory,
         &agent_id,
@@ -129,7 +129,7 @@ async fn test_parallel_blog_workflow() {
     let config = load_yml("parallel-blog-workflow.yml");
     let agent_id = config.agent.agent_id.clone();
 
-    let factory = assemble(config);
+    let factory = assemble(config).await;
     let output = run_once(&factory, &agent_id, "用 Rust 和 Python 做对比,哪个适合写爬虫").await;
 
     tracing::info!("=== Parallel 输出总览 ===");

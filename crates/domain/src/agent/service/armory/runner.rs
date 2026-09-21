@@ -89,4 +89,9 @@ impl AgentRegistry {
     pub fn get(&self, id: &str) -> Option<crate::agent::model::valobj::agent_register::AiAgentRegisterVO> { self.map.read().get(id).cloned() }
     pub fn len(&self) -> usize { self.map.read().len() }
     pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    /// 返回所有已注册 agent 的克隆快照
+    pub fn list_all(&self) -> Vec<(String, crate::agent::model::valobj::agent_register::AiAgentRegisterVO)> {
+        self.map.read().iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
 }

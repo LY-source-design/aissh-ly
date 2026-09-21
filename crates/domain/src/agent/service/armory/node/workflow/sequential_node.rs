@@ -1,12 +1,12 @@
 //! SequentialWorkflowRunner — 按顺序跑 sub_agents,上一个 output 传给下一个 input
 //!
-//! 事件:run() 头尾发 WorkflowStart / WorkflowComplete(无论成功失败都发 Complete,
-//! 失败时 error 字段填上,便于前端感知工作流结束态)。
+//! run_stream() 是**真正的流式串联**:逐个 sub_agent 调 run_stream(),
+//! 把每个 AgentEvent 都 forward 到上层 channel(包括 ToolCall/ToolResult/StreamChunk 等)。
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::SinkExt;
+use futures::{SinkExt, StreamExt};
 
 use crate::agent::model::entity::armory_command::ArmoryCommandEntity;
 use crate::agent::model::valobj::agent_register::AiAgentRegisterVO;
@@ -69,7 +69,6 @@ impl AgentRunner for SequentialWorkflowRunner {
     async fn run(&self, user_id: &str, session_id: &str, message: String) -> anyhow::Result<String> {
         tracing::info!("[Sequential:{}] start, {} agents", self.name, self.sub_agents.len());
 
-        // WorkflowStart
         let mut start_ev = AgentEvent::new(
             AgentEventKind::WorkflowStart, &self.name, user_id, session_id, 0,
         );
@@ -78,7 +77,6 @@ impl AgentRunner for SequentialWorkflowRunner {
 
         let result = self.run_inner(user_id, session_id, message).await;
 
-        // WorkflowComplete(无论成功失败都发,error 字段填上)
         let mut end_ev = AgentEvent::new(
             AgentEventKind::WorkflowComplete, &self.name, user_id, session_id, 0,
         );
@@ -91,25 +89,20 @@ impl AgentRunner for SequentialWorkflowRunner {
         result
     }
 
-    /// 流式入口(退化版):
-    /// spawn task 调 run_inner,事件同时发 sink + 推 channel
-    /// 注:当前实现只产出 WorkflowStart / WorkflowComplete 两个事件,
-    /// sub_agent 内部的流式 chunk 不会逐个 forward(因为 sub_agent 是 dyn AgentRunner,
-    /// 不能 clone 进 spawn task 同时调其 run_stream 真流式串联)
-    /// 真流式串联需要在 sub_agent.run_stream 返回的 stream 上 stream::flatten —— 后续优化
+    /// 真流式串联:逐个 sub_agent 调 run_stream(),每个事件 forward 到上层 channel
     fn run_stream(
         &self,
         user_id: &str,
         session_id: &str,
         message: String,
     ) -> AgentEventStream {
-        let this = self.clone();  // SequentialWorkflowRunner: Clone
+        let this = self.clone();
         let user_id = user_id.to_string();
         let session_id = session_id.to_string();
-        let (mut tx, rx) = futures::channel::mpsc::channel::<AgentEvent>(8);
+        let (mut tx, rx) = futures::channel::mpsc::channel::<AgentEvent>(256);
 
         tokio::spawn(async move {
-            // WorkflowStart → sink + tx
+            // 1. WorkflowStart
             let mut start = AgentEvent::new(
                 AgentEventKind::WorkflowStart, &this.name, &user_id, &session_id, 0,
             );
@@ -118,20 +111,53 @@ impl AgentRunner for SequentialWorkflowRunner {
             this.sink.on_event(start.clone()).await;
             if tx.send(start).await.is_err() { return; }
 
-            // 调 run_inner(同步等结果,事件本身在 run_inner 内不会发 sink,
-            // 因为 run_inner 调 sub_agent.run() 会触发 EventAgent.emit)
-            // 注:sub_agent 的 EventAgent.run() 内部仍会发 sink,
-            // 但那些事件不会推到当前 tx(因为没有 sink 路径连到 tx)
-            // —— 这是退化版的局限,真流式串联后续优化
-            let result = this.run_inner(&user_id, &session_id, message).await;
+            // 2. 逐个 sub_agent 跑 run_stream,把事件全部 forward
+            let mut current_input = message;
+            let mut last_output = String::new();
+            let mut first_error: Option<String> = None;
 
-            // WorkflowComplete → sink + tx
+            for (i, agent) in this.sub_agents.iter().enumerate() {
+                tracing::info!("[Sequential:{}] stream step {}/{}", this.name, i + 1, this.sub_agents.len());
+
+                let sub_stream = agent.run_stream(&user_id, &session_id, current_input.clone());
+                let mut sub_stream = Box::pin(sub_stream);
+
+                while let Some(ev) = sub_stream.next().await {
+                    // 如果上层已 drop,中止
+                    if tx.send(ev.clone()).await.is_err() { return; }
+
+                    // 跟踪 StepComplete 的 output 传给下一个
+                    if let AgentEventKind::StepComplete = &ev.kind {
+                        if let Some(output) = &ev.output {
+                            last_output = output.clone();
+                        }
+                    }
+                    // 跟踪 Error
+                    if let AgentEventKind::Error = &ev.kind {
+                        if first_error.is_none() {
+                            first_error = ev.error.clone();
+                        }
+                    }
+                }
+
+                // 用 sub_agent 的 StepComplete output 作为下一个的 input
+                if i + 1 < this.sub_agents.len() {
+                    current_input = format!("{}\n\n[Previous output]:\n{}", current_input, last_output);
+                } else {
+                    current_input = last_output.clone();
+                }
+
+                // 如果出错了就提前退出循环
+                if first_error.is_some() { break; }
+            }
+
+            // 3. WorkflowComplete
             let mut end = AgentEvent::new(
                 AgentEventKind::WorkflowComplete, &this.name, &user_id, &session_id, 0,
             );
-            match &result {
-                Ok(o)  => end.output = Some(o.clone()),
-                Err(e) => end.error  = Some(e.to_string()),
+            match first_error {
+                Some(e) => end.error = Some(e),
+                None    => end.output = Some(last_output),
             }
             end.sequence = this.seq.next();
             this.sink.on_event(end.clone()).await;
@@ -189,7 +215,6 @@ impl MultiThreadStrategyRouter<ArmoryCommandEntity, ArmoryDynamicContext, AiAgen
 
         let sub_agents = ctx.query_agent_list(&wf.sub_agents);
 
-        // 注入 module 级统一 sink + 全局序列号,使 runner 能发 WorkflowStart/Complete
         let runner = SequentialWorkflowRunner::new(
             wf.name.clone(),
             sub_agents,

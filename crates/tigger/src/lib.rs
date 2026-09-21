@@ -3,4 +3,5 @@
 
 pub mod http;
 
+pub use http::agent_controller::AppState;
 pub use http::router;

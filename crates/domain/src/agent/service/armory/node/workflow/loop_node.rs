@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::SinkExt;
+use futures::{SinkExt, StreamExt};
 
 use crate::agent::model::entity::armory_command::ArmoryCommandEntity;
 use crate::agent::model::valobj::agent_register::AiAgentRegisterVO;
@@ -106,11 +106,7 @@ impl AgentRunner for LoopWorkflowRunner {
         result
     }
 
-    /// 流式入口(退化版):
-    /// spawn task 调 run_inner,头尾发 WorkflowStart/Complete 到 sink + tx
-    /// 注:当前只产出头尾事件,iteration 内部的 chunk 走 sub_agent.run() 自带 sink 路径
-    /// (即 sub_agent 的 EventAgent 仍会通过 sink 发 StepStart/StreamChunk/StepComplete,
-    /// 但不会推到当前 tx —— 这是退化版局限,真流式串联后续优化)
+    /// 真流式循环:每次迭代都调 run_stream,事件逐个 forward
     fn run_stream(
         &self,
         user_id: &str,
@@ -120,10 +116,10 @@ impl AgentRunner for LoopWorkflowRunner {
         let this = self.clone();
         let user_id = user_id.to_string();
         let session_id = session_id.to_string();
-        let (mut tx, rx) = futures::channel::mpsc::channel::<AgentEvent>(8);
+        let (mut tx, rx) = futures::channel::mpsc::channel::<AgentEvent>(256);
 
         tokio::spawn(async move {
-            // WorkflowStart(带 max_iterations 信息)
+            // 1. WorkflowStart
             let mut start = AgentEvent::new(
                 AgentEventKind::WorkflowStart, &this.name, &user_id, &session_id, 0,
             );
@@ -132,16 +128,61 @@ impl AgentRunner for LoopWorkflowRunner {
             this.sink.on_event(start.clone()).await;
             if tx.send(start).await.is_err() { return; }
 
-            // 调 run_inner(同步等结果)
-            let result = this.run_inner(&user_id, &session_id, message).await;
+            // 2. 循环跑 sub_agent.run_stream(),每次迭代事件全部 forward
+            let mut current_input = message;
+            let mut last_output = String::new();
+            let mut first_error: Option<String> = None;
+            let mut finished = false;
 
-            // WorkflowComplete
+            for i in 0..this.max_iterations {
+                tracing::info!("[Loop:{}] stream iteration {}", this.name, i + 1);
+
+                let sub_stream = this.sub_agent.run_stream(&user_id, &session_id, current_input.clone());
+                let mut sub_stream = Box::pin(sub_stream);
+
+                while let Some(ev) = sub_stream.next().await {
+                    if tx.send(ev.clone()).await.is_err() { return; }
+
+                    if let AgentEventKind::StepComplete = &ev.kind {
+                        if let Some(output) = &ev.output {
+                            last_output = output.clone();
+                            // 判断 finish 条件
+                            let lower = output.to_lowercase();
+                            if lower.contains("finish") || lower.contains("{\"action\":\"finish\"}") {
+                                finished = true;
+                            }
+                        }
+                    }
+                    if let AgentEventKind::Error = &ev.kind {
+                        if first_error.is_none() {
+                            first_error = ev.error.clone();
+                        }
+                    }
+                }
+
+                // finish 或出错就退出循环
+                if finished || first_error.is_some() { break; }
+
+                current_input = last_output.clone();
+            }
+
+            // 3. WorkflowComplete
+            let final_output = if finished {
+                // 从 last_output 中清理掉 finish 标记
+                last_output.lines()
+                    .filter(|line| !line.trim().to_lowercase().contains("finish"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                last_output
+            };
+
             let mut end = AgentEvent::new(
                 AgentEventKind::WorkflowComplete, &this.name, &user_id, &session_id, 0,
             );
-            match &result {
-                Ok(o)  => end.output = Some(o.clone()),
-                Err(e) => end.error  = Some(e.to_string()),
+            match first_error {
+                Some(e) => end.error = Some(e),
+                None    => end.output = Some(final_output),
             }
             end.sequence = this.seq.next();
             this.sink.on_event(end.clone()).await;
