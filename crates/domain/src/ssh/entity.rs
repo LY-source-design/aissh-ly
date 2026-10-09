@@ -1,0 +1,193 @@
+//! SSH 领域实体（对齐 Java SshConnectionEntity / SshConnectionConfigEntity / TerminalSessionEntity）
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Result};
+
+/// 认证方式（对齐 Java AuthTypeEnum）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthType {
+    /// 密码认证
+    Password,
+    /// 私钥认证
+    PrivateKey,
+}
+
+impl AuthType {
+    /// 持久化编码（对齐 Java AuthTypeEnum#getCode）
+    pub fn code(self) -> i32 {
+        match self {
+            AuthType::Password => 1,
+            AuthType::PrivateKey => 2,
+        }
+    }
+
+    /// 从持久化编码还原（未知值按密码处理，对齐 Java fromCode）
+    pub fn from_code(code: i32) -> AuthType {
+        match code {
+            2 => AuthType::PrivateKey,
+            _ => AuthType::Password,
+        }
+    }
+}
+
+/// 连接状态（对齐 Java ConnectionStatusEnum）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionStatus {
+    /// 未连接
+    Disconnected,
+    /// 已连接
+    Connected,
+    /// 连接中
+    Connecting,
+    /// 连接失败
+    Failed,
+}
+
+impl ConnectionStatus {
+    /// 持久化编码（对齐 Java ConnectionStatusEnum#getCode）
+    pub fn code(self) -> i32 {
+        match self {
+            ConnectionStatus::Disconnected => 0,
+            ConnectionStatus::Connected => 1,
+            ConnectionStatus::Connecting => 2,
+            ConnectionStatus::Failed => 3,
+        }
+    }
+
+    /// 从持久化编码还原（未知值按未连接处理，对齐 Java fromCode）
+    pub fn from_code(code: i32) -> ConnectionStatus {
+        match code {
+            1 => ConnectionStatus::Connected,
+            2 => ConnectionStatus::Connecting,
+            3 => ConnectionStatus::Failed,
+            _ => ConnectionStatus::Disconnected,
+        }
+    }
+}
+
+/// 当前毫秒时间戳（终端会话活跃时间用，无需第三方时间库）
+pub fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+/// SSH 连接实体（对齐 Java SshConnectionEntity）
+///
+/// 密码/私钥在实体层持有明文；加解密由基础设施仓储负责（对齐 Java repository.toPO/toEntity）。
+#[derive(Debug, Clone)]
+pub struct SshConnection {
+    pub id: Option<i64>,
+    pub connection_id: String,
+    pub connection_name: String,
+    pub host: String,
+    pub port: i32,
+    pub username: String,
+    pub auth_type: AuthType,
+    pub password: Option<String>,
+    pub private_key: Option<String>,
+    /// 凭据是否已加密存储（对齐 PO.encrypted，出入库时由仓储维护）
+    pub encrypted: bool,
+    pub status: ConnectionStatus,
+    pub user_id: String,
+    /// ISO 字符串时间（由 SQLite CURRENT_TIMESTAMP 生成）
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub deleted: bool,
+}
+
+impl SshConnection {
+    /// 校验必填字段（对齐 Java SshConnectionEntity#validate）
+    pub fn validate(&self) -> Result<()> {
+        if self.connection_name.trim().is_empty() {
+            bail!("连接名称不能为空");
+        }
+        if self.host.trim().is_empty() {
+            bail!("主机地址不能为空");
+        }
+        if self.port <= 0 || self.port > 65535 {
+            bail!("端口号不合法");
+        }
+        if self.username.trim().is_empty() {
+            bail!("用户名不能为空");
+        }
+        Ok(())
+    }
+}
+
+/// SSH 连接高级配置实体（对齐 Java SshConnectionConfigEntity）
+#[derive(Debug, Clone)]
+pub struct SshConnectionConfig {
+    pub id: Option<i64>,
+    pub connection_id: String,
+    pub connect_timeout: i32,
+    pub keepalive_interval: i32,
+    pub startup_command: Option<String>,
+    pub compression: bool,
+    pub strict_host_key_check: bool,
+    pub known_hosts: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl SshConnectionConfig {
+    /// 补默认值（对齐 Java SshConnectionConfigEntity#withDefaults）
+    pub fn with_defaults(&mut self) {
+        if self.connect_timeout <= 0 {
+            self.connect_timeout = 10;
+        }
+        if self.keepalive_interval <= 0 {
+            self.keepalive_interval = 60;
+        }
+        // compression / strict_host_key_check 为 bool，无需默认值（false / true 由请求默认）
+    }
+}
+
+/// 终端会话实体（对齐 Java TerminalSessionEntity，仅内存态，不落库）
+#[derive(Debug, Clone)]
+pub struct TerminalSession {
+    /// 会话ID
+    pub session_id: String,
+    /// SSH连接ID
+    pub connection_id: String,
+    /// 终端列数
+    pub cols: u32,
+    /// 终端行数
+    pub rows: u32,
+    /// 通道ID（russh ChannelId 调试信息）
+    pub channel_id: Option<String>,
+    /// 会话状态: 0-未激活, 1-活跃, 2-已关闭
+    pub status: i32,
+    /// 创建时间（毫秒时间戳）
+    pub created_at: i64,
+    /// 最后活跃时间（毫秒时间戳）
+    pub last_active_at: i64,
+}
+
+impl TerminalSession {
+    /// 新建活跃会话（对齐 Java builder 默认 status=1）
+    pub fn new(session_id: String, connection_id: String, cols: u32, rows: u32) -> Self {
+        let now = now_millis();
+        TerminalSession {
+            session_id,
+            connection_id,
+            cols,
+            rows,
+            channel_id: None,
+            status: 1,
+            created_at: now,
+            last_active_at: now,
+        }
+    }
+
+    /// 会话是否有效（对齐 Java TerminalSessionEntity#isActive）
+    pub fn is_active(&self) -> bool {
+        self.status == 1 && !self.session_id.is_empty()
+    }
+
+    /// 更新最后活跃时间（对齐 Java TerminalSessionEntity#touch）
+    pub fn touch(&mut self) {
+        self.last_active_at = now_millis();
+    }
+}

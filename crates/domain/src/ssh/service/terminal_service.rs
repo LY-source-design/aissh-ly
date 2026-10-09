@@ -1,0 +1,196 @@
+//! service::terminal_service — SSH 终端领域服务（对齐 Java SshTerminalService）
+//!
+//! 职责：
+//! - sessionCache：session_id -> TerminalSession 内存缓存（对齐 Java ConcurrentHashMap）
+//! - 打开/执行/读写/调整大小/关闭 终端会话的业务规则编排
+//! - 底层 channel 管理委托基础设施层（TerminalSessionPort），并依赖 SshSessionPort 校验连接状态
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::{bail, Result};
+use parking_lot::Mutex;
+use uuid::Uuid;
+
+use crate::ssh::entity::TerminalSession;
+use crate::ssh::port::{SshSessionPort, TerminalSessionPort};
+
+/// SSH 终端领域服务
+pub struct SshTerminalService {
+    session_port: Arc<dyn SshSessionPort>,
+    terminal_port: Arc<dyn TerminalSessionPort>,
+    /// 会话缓存（对齐 Java sessionCache）
+    session_cache: Mutex<HashMap<String, TerminalSession>>,
+}
+
+impl SshTerminalService {
+    pub fn new(
+        session_port: Arc<dyn SshSessionPort>,
+        terminal_port: Arc<dyn TerminalSessionPort>,
+    ) -> Self {
+        SshTerminalService {
+            session_port,
+            terminal_port,
+            session_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 打开终端会话（对齐 Java SshTerminalService#openTerminal）
+    pub async fn open_terminal(
+        &self,
+        connection_id: &str,
+        cols: u32,
+        rows: u32,
+    ) -> Result<TerminalSession> {
+        tracing::info!(
+            "打开终端会话 connectionId={} cols={} rows={}",
+            connection_id,
+            cols,
+            rows
+        );
+
+        // 1. 检查 SSH 连接是否已建立
+        if !self.session_port.is_connected(connection_id).await {
+            bail!("SSH连接未建立，请先连接");
+        }
+
+        // 2. 清理同一 connectionId 的旧会话（基础设施层负责关闭 channel，这里清理域层缓存）
+        {
+            let mut cache = self.session_cache.lock();
+            cache.retain(|_, session| session.connection_id != connection_id);
+        }
+
+        // 3. 通过基础设施层打开终端会话
+        let session_id = self
+            .terminal_port
+            .open_terminal(connection_id, cols, rows)
+            .await?;
+
+        // 4. 创建并缓存会话实体
+        let entity = TerminalSession::new(
+            session_id.clone(),
+            connection_id.to_string(),
+            cols,
+            rows,
+        );
+        self.session_cache
+            .lock()
+            .insert(session_id.clone(), entity.clone());
+
+        tracing::info!("终端会话创建成功 sessionId={}", session_id);
+        Ok(entity)
+    }
+
+    /// 执行命令并等待输出（对齐 Java SshTerminalService#executeCommand，超时 30s）
+    pub async fn execute_command(&self, session_id: &str, command: &str) -> Result<String> {
+        // 1. 校验会话
+        self.ensure_active(session_id).await?;
+
+        // 2. 写入命令 + 换行，等待 Shell prompt 重新出现（超时 30 秒）
+        let output = self
+            .terminal_port
+            .execute_command_and_wait(session_id, command, 30_000)
+            .await?;
+
+        // 3. 更新活跃时间
+        if let Some(session) = self.session_cache.lock().get_mut(session_id) {
+            session.touch();
+        }
+
+        tracing::debug!(
+            "命令执行完成 sessionId={} outputLength={}",
+            session_id,
+            output.len()
+        );
+        Ok(output)
+    }
+
+    /// 读取终端输出（对齐 Java SshTerminalService#readTerminal）
+    pub async fn read_terminal(&self, session_id: &str) -> Result<String> {
+        self.ensure_active(session_id).await?;
+        let output = self.terminal_port.read(session_id).await?;
+        if let Some(session) = self.session_cache.lock().get_mut(session_id) {
+            session.touch();
+        }
+        Ok(output)
+    }
+
+    /// 写入终端（对齐 Java SshTerminalService#writeTerminal）
+    pub async fn write_terminal(&self, session_id: &str, input: &str) -> Result<()> {
+        self.ensure_active(session_id).await?;
+        self.terminal_port.write(session_id, input).await?;
+        if let Some(session) = self.session_cache.lock().get_mut(session_id) {
+            session.touch();
+        }
+        Ok(())
+    }
+
+    /// 调整终端大小（对齐 Java SshTerminalService#resizeTerminal）
+    pub async fn resize_terminal(&self, session_id: &str, cols: u32, rows: u32) -> Result<()> {
+        self.ensure_active(session_id).await?;
+        self.terminal_port.resize(session_id, cols, rows).await?;
+        if let Some(session) = self.session_cache.lock().get_mut(session_id) {
+            session.cols = cols;
+            session.rows = rows;
+            session.touch();
+        }
+        Ok(())
+    }
+
+    /// 查询会话（返回副本）
+    pub async fn get_terminal_session(&self, session_id: &str) -> Option<TerminalSession> {
+        self.session_cache.lock().get(session_id).cloned()
+    }
+
+    /// 关闭终端会话（对齐 Java SshTerminalService#closeTerminal）
+    pub async fn close_terminal(&self, session_id: &str) {
+        tracing::info!("关闭终端会话 sessionId={}", session_id);
+
+        let removed = self.session_cache.lock().remove(session_id);
+        if removed.is_some() {
+            if let Err(e) = self.terminal_port.close_session(session_id).await {
+                tracing::warn!("关闭底层终端会话失败 sessionId={} err={}", session_id, e);
+            }
+            tracing::info!("终端会话已关闭 sessionId={}", session_id);
+        }
+    }
+
+    /// 会话是否存在
+    pub async fn session_exists(&self, session_id: &str) -> bool {
+        self.session_cache.lock().contains_key(session_id)
+    }
+
+    /// 会话数量（启动日志/探活用）
+    pub fn session_count(&self) -> usize {
+        self.session_cache.lock().len()
+    }
+
+    // ========== 内部方法 ==========
+
+    /// 校验会话存在且活跃
+    ///
+    /// 两层校验：域层缓存存在且 status 活跃 + 底层 channel 未被服务端关闭。
+    /// 单查缓存不够——缓存只在 close_terminal 时移除，channel 被 sshd 单方面
+    /// 关闭时缓存仍会命中，导致 read 持续返回断连标记。
+    async fn ensure_active(&self, session_id: &str) -> Result<()> {
+        let cache_ok = self
+            .session_cache
+            .lock()
+            .get(session_id)
+            .map(|s| s.is_active())
+            .unwrap_or(false);
+        if !cache_ok {
+            bail!("终端会话不存在或已关闭");
+        }
+        // 透传底层 channel 存活检查：channel 已被服务端关闭时拒绝后续操作
+        if !self.terminal_port.session_exists(session_id).await {
+            bail!("终端会话已断开");
+        }
+        Ok(())
+    }
+}
+
+/// 生成会话 ID（基础设施层 open_terminal 返回主键，domain 提供兜底生成）
+pub fn generate_session_id() -> String {
+    Uuid::new_v4().simple().to_string()
+}
