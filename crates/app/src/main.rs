@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use agent_runtime::AIAgentReActService;
 use domain::agent::service::armory::matter::mcp::server::build_ssh_execute_tool;
 use domain::agent::service::armory::matter::skills::SkillLoaderConfig;
 use domain::agent::service::armory::{ArmoryFactory, ArmoryService};
@@ -120,12 +121,17 @@ async fn main() {
         factory.mcp_registry().len()
     );
 
+    // === Step 3.5: 构造 AIAgentReActService（agent_runtime 层）===
+    // agent 装配完成后才能拿到 AgentRegistry，故 ReAct service 必须在此处构造
+    let ai_agent_react_service = Arc::new(AIAgentReActService::new(factory.agent_registry().clone()));
+
     // === Step 4: 构建 AppState + 启动 axum ===
     let state = AppState {
         registry: factory.agent_registry().clone(),
         _factory: factory.clone(), // 持有 ArmoryFactory 生命周期 = App 生命周期
         ssh_connection_service,
         ssh_terminal_service,
+        ai_agent_react_service,
     };
 
     let app = router(state);

@@ -24,6 +24,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use agent_runtime::{AIAgentReActService, ReActRequest};
 use domain::agent::{AgentEvent, AgentEventKind, AgentRegistry, ArmoryFactory};
 use domain::ssh::{SshConnectionService, SshTerminalService};
 use futures::StreamExt;
@@ -43,6 +44,8 @@ pub struct AppState {
     pub _factory: Arc<ArmoryFactory>,
     pub ssh_connection_service: Arc<SshConnectionService>,
     pub ssh_terminal_service: Arc<SshTerminalService>,
+    /// ReAct 责任链服务（chat/chat_stream 经此中转，富化/剪裁/后处理留白）
+    pub ai_agent_react_service: Arc<AIAgentReActService>,
 }
 
 // ============================================================================
@@ -112,27 +115,20 @@ async fn chat(
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-    // 1. 从 registry 找 agent
-    let vo = match state.registry.get(&req.agent_id) {
-        Some(vo) => vo,
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(ApiResponse::<ChatResponse>::err(
-                    "404",
-                    format!("agent '{}' 未注册", req.agent_id),
-                )),
-            )
-                .into_response();
-        }
+    // 构造 ReAct 请求（经 agent_runtime 走 ReAct 链路封装，非流式直接调 runner.run）
+    let react_req = ReActRequest::new(
+        req.agent_id.clone(),
+        req.user_id.clone(),
+        session_id.clone(),
+        req.message,
+    );
+    let react_req = match req.terminal_session_id.as_ref() {
+        Some(tid) => react_req.with_terminal_session(tid.clone()),
+        None => react_req,
     };
 
-    // 2. 调非流式 run() 等完整 String(透传 terminal_session_id 给 runner 层)
-    match vo
-        .runner
-        .run(&req.user_id, &session_id, req.terminal_session_id.as_deref(), req.message)
-        .await
-    {
+    // 调 runtime 层 service.chat() —— 不走责任链，直接透传 domain runner.run()
+    match state.ai_agent_react_service.chat(react_req).await {
         Ok(content) => Json(ApiResponse::ok(ChatResponse { content, session_id })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -162,29 +158,24 @@ async fn chat_stream(
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-    // 1. 从 registry 找 agent
-    let vo = match state.registry.get(&req.agent_id) {
-        Some(vo) => vo,
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(ApiResponse::<()>::err(
-                    "404",
-                    format!("agent '{}' 未注册", req.agent_id),
-                )),
-            )
-                .into_response();
-        }
-    };
-
-    // 2. runner stream: AgentEvent → 按 kind 路由到 SSE event name(透传 terminal_session_id)
-    let sid_for_filter = session_id.clone();
-    let event_stream = vo.runner.run_stream(
-        &req.user_id,
-        &session_id,
-        req.terminal_session_id.as_deref(),
+    // 构造 ReAct 请求（经 agent_runtime 责任链：RootNode → AiCallNode → UserFeedbackNode）
+    let react_req = ReActRequest::new(
+        req.agent_id.clone(),
+        req.user_id.clone(),
+        session_id.clone(),
         req.message,
     );
+    let react_req = match req.terminal_session_id.as_ref() {
+        Some(tid) => react_req.with_terminal_session(tid.clone()),
+        None => react_req,
+    };
+
+    // 调 runtime 层 service.chat_stream() 获取事件流
+    //   AgentEvent → 按 kind 路由到 SSE event name
+    // 注意：agent 未注册时 service 内部会返回一个只发 Error 事件的 stream，
+    //   经 filter_map 后会作为 "error" SSE event 推给前端
+    let sid_for_filter = session_id.clone();
+    let event_stream = state.ai_agent_react_service.chat_stream(react_req);
     let sse_event_stream = event_stream
         .filter_map(move |ev: AgentEvent| {
             let sid = sid_for_filter.clone();

@@ -5,4 +5,9 @@ edition = "2024"
 
 [dependencies]
 domain = { path = "../domain" }
-
+futures = { workspace = true }
+async-trait = { workspace = true }
+parking_lot = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true }
