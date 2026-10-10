@@ -15,3 +15,8 @@ pub use model::valobj::agent_manifest::{AgentManifest, AgentManifestEntry};
 pub use service::config_service::AgentConfigService;
 pub use service::armory::{ArmoryDynamicContext, ArmoryFactory, ArmoryService, AgentEntry, AgentRegistry, AgentRunner};
 pub use service::armory::event::{AgentEvent, AgentEventKind};
+pub use service::context::{
+    ContextProvider, ContextService, EnrichContext, MileStoneProvider, MileStoneTracker,
+    SystemInfoContextProvider,
+};
+pub use model::valobj::prompt_context::PromptContextVO;

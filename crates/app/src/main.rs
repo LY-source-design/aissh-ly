@@ -121,9 +121,29 @@ async fn main() {
         factory.mcp_registry().len()
     );
 
+    // === Step 3.4: 构造 ContextService + 里程碑跟踪器单例（domain业务层上下文处理服务）===
+    // milestone_tracker 为 AiCallNode(每轮 detect 写入) 与 MileStoneProvider(读取注入 prompt)
+    // 共享的跨轮、按 sessionId 隔离单例
+    let milestone_tracker = Arc::new(domain::agent::service::context::MileStoneTracker::new());
+    // 收集所有 ContextProvider 实现，按 order 降序执行富化
+    let mut context_service_inner = domain::agent::service::context::ContextService::new();
+    context_service_inner.register(Box::new(
+        domain::agent::service::context::SystemInfoContextProvider::new(
+            ssh_terminal_service.clone(),
+        ),
+    ));
+    context_service_inner.register(Box::new(
+        domain::agent::service::context::MileStoneProvider::new(milestone_tracker.clone()),
+    ));
+    let context_service = Arc::new(context_service_inner);
+
     // === Step 3.5: 构造 AIAgentReActService（agent_runtime 层）===
     // agent 装配完成后才能拿到 AgentRegistry，故 ReAct service 必须在此处构造
-    let ai_agent_react_service = Arc::new(AIAgentReActService::new(factory.agent_registry().clone()));
+    let ai_agent_react_service = Arc::new(AIAgentReActService::new(
+        factory.agent_registry().clone(),
+        context_service,
+        milestone_tracker,
+    ));
 
     // === Step 4: 构建 AppState + 启动 axum ===
     let state = AppState {

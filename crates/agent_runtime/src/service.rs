@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use domain::agent::service::armory::event::{AgentEvent, AgentEventKind, AgentEventSink, EventSequence, NoopSink};
 use domain::agent::service::armory::runner::AgentEventStream;
+use domain::agent::service::context::{ContextService, MileStoneTracker};
 use domain::agent::AgentRegistry;
 use domain::framework::chain_of_responsibility::{NodeRegistry, StrategyRouter, panic_handler};
 use futures::channel::mpsc;
@@ -30,13 +31,22 @@ use crate::request::ReActRequest;
 /// - `root`：责任链入口（RootNode）
 pub struct AIAgentReActService {
     agent_registry: Arc<AgentRegistry>,
+    /// domain 业务层上下文处理服务（注入 ReActContext，供 AiCallNode 调用）
+    context_service: Arc<ContextService>,
+    /// 里程碑跟踪器单例（注入 ReActContext，AiCallNode 每轮 detect 写入；
+    /// 与 MileStoneProvider 共享同一实例）
+    milestone_tracker: Arc<MileStoneTracker>,
     #[allow(unused)]
     node_registry: Arc<NodeRegistry<ReActRequest, ReActContext, AgentEventStream>>,
     root: Arc<dyn StrategyRouter<ReActRequest, ReActContext, AgentEventStream>>,
 }
 
 impl AIAgentReActService {
-    pub fn new(agent_registry: Arc<AgentRegistry>) -> Self {
+    pub fn new(
+        agent_registry: Arc<AgentRegistry>,
+        context_service: Arc<ContextService>,
+        milestone_tracker: Arc<MileStoneTracker>,
+    ) -> Self {
         let node_registry = Arc::new(NodeRegistry::<
             ReActRequest,
             ReActContext,
@@ -56,6 +66,8 @@ impl AIAgentReActService {
 
         Self {
             agent_registry,
+            context_service,
+            milestone_tracker,
             node_registry,
             root,
         }
@@ -87,6 +99,8 @@ impl AIAgentReActService {
             vo.runner,
             Arc::new(NoopSink) as Arc<dyn AgentEventSink>,
             Arc::new(EventSequence::default()),
+            self.context_service.clone(),
+            self.milestone_tracker.clone(),
         );
 
         self.root.router(req, ctx)

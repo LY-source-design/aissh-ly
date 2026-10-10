@@ -55,9 +55,12 @@ impl MultiThreadStrategyRouter<ReActRequest, ReActContext, AgentEventStream> for
 
         // 初始化上下文数据占位：
         // - enriched_message / pruned_history 已由 ReActContext::new 置空
+        // - history_message 初始化为空数组：AiCallNode 后续会把每个流式片段
+        //   聚合成 HistoryMessage（role + message + tool_info）追加到此数组
         // - 留白：后续可在此注入运行期公共数据（如 trace_id、客户端版本、限流信息等）
         ctx.enriched_message = None;
         ctx.pruned_history.clear();
+        ctx.history_message = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
 
         // 路由到下一个节点（AiCallNode）
         self.router(req, ctx)

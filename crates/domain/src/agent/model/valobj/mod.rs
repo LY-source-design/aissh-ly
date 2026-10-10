@@ -4,3 +4,4 @@ pub mod agent_config;
 pub mod agent_manifest;
 pub mod agent_register;
 pub mod agent_type;
+pub mod prompt_context;
