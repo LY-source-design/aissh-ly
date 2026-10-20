@@ -4,6 +4,8 @@
 
 use async_trait::async_trait;
 
+use crate::ssh::entity::CommandExecResult;
+
 /// 终端会话端口：管理 SSH 终端会话（打开/写入/读取/执行/调整大小/关闭）
 ///
 /// 每个会话对应一条 SSH channel（pty-req shell），实现方以 session_id 为键缓存会话状态。
@@ -30,6 +32,19 @@ pub trait TerminalSessionPort: Send + Sync {
         command: &str,
         timeout_ms: u64,
     ) -> anyhow::Result<String>;
+
+    /// 执行命令并等待 UUID marker 出现（marker 完成判定）
+    ///
+    /// 写入 `命令 + echo "<marker>:$?"`，marker 的执行结果行出现即命令确定结束，
+    /// 不依赖输出稳定/prompt 猜测；退出码随 marker 一并解析返回。
+    /// 超时未收到 marker 时返回已积累的部分输出且 `timed_out=true`。
+    async fn execute_command_with_marker(
+        &self,
+        session_id: &str,
+        command: &str,
+        marker: &str,
+        timeout_ms: u64,
+    ) -> anyhow::Result<CommandExecResult>;
 
     /// 调整终端大小
     async fn resize(&self, session_id: &str, cols: u32, rows: u32) -> anyhow::Result<()>;

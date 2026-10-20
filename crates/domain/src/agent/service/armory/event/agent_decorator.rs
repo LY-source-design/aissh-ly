@@ -18,6 +18,7 @@ use futures::{SinkExt, StreamExt};
 use super::types::{AgentEvent, AgentEventKind};
 use super::{AgentEventSink, EventSequence};
 use crate::agent::service::armory::runner::{AgentEventStream, AgentRunner as DomainAgentRunner};
+use crate::agent::service::context::ContextMessage;
 
 pub struct EventAgent {
     agent: Arc<rig::agent::Agent>,
@@ -223,26 +224,19 @@ impl EventAgent {
         // 推 channel 失败说明上层已 drop,返回 false 中止
         tx.send(ev).await.is_ok()
     }
-}
 
-#[async_trait]
-impl DomainAgentRunner for EventAgent {
-    async fn run(
+    /// 流式事件流的底层 spawn 实现 — run_stream / run_stream_with_history 共用。
+    ///
+    /// `rig_history` 非空时经 rig [`AgentRunner::history`](rig::agent::AgentRunner::history)
+    /// 注入,显式 history 一旦传入即完全 bypass rig 原生记忆系统(不 load 不 save);
+    /// 为空则走 rig 默认无历史路径,等价改造前行为。
+    fn spawn_event_stream(
         &self,
         user_id: &str,
         session_id: &str,
         terminal_session_id: Option<&str>,
         message: String,
-    ) -> anyhow::Result<String> {
-        self.run_with_events(user_id, session_id, terminal_session_id, message).await
-    }
-
-    fn run_stream(
-        &self,
-        user_id: &str,
-        session_id: &str,
-        terminal_session_id: Option<&str>,
-        message: String,
+        rig_history: Vec<rig::completion::Message>,
     ) -> AgentEventStream {
         let agent = self.agent.clone();
         let name = self.agent_name.clone();
@@ -277,7 +271,14 @@ impl DomainAgentRunner for EventAgent {
 
             // 2. 消费 rig stream,每个 item 转 events,逐个发 sink + tx
             let mut collected_text = String::new();
-            let mut stream = agent.runner(full_message).stream().await;
+            // 非空 rig_history 经 .history() 注入,绕过 rig 原生记忆;空则走默认
+            let runner = agent.runner(full_message);
+            let runner = if rig_history.is_empty() {
+                runner
+            } else {
+                runner.history(rig_history)
+            };
+            let mut stream = runner.stream().await;
 
             while let Some(item) = stream.next().await {
                 match item {
@@ -312,5 +313,61 @@ impl DomainAgentRunner for EventAgent {
         });
 
         Box::pin(rx)
+    }
+}
+
+#[async_trait]
+impl DomainAgentRunner for EventAgent {
+    async fn run(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        terminal_session_id: Option<&str>,
+        message: String,
+    ) -> anyhow::Result<String> {
+        self.run_with_events(user_id, session_id, terminal_session_id, message).await
+    }
+
+    fn run_stream(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        terminal_session_id: Option<&str>,
+        message: String,
+    ) -> AgentEventStream {
+        // 无外部历史,委托给 spawn_event_stream 传空 history(等价改造前行为)
+        self.spawn_event_stream(user_id, session_id, terminal_session_id, message, Vec::new())
+    }
+
+    fn run_stream_with_history(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        terminal_session_id: Option<&str>,
+        message: String,
+        history: &[ContextMessage],
+    ) -> AgentEventStream {
+        // ContextMessage → rig::completion::Message 映射:当前仅纯文本消息
+        // (system/user/assistant)能精确映射;tool 角色因 ContextMessage 无
+        // tool_call_id/tool_name 字段,退化为 user 文本以避免 rig 因
+        // tool_call/tool_result 不配对校验失败。后续 ContextMessage 结构化后修正。
+        let rig_history: Vec<rig::completion::Message> =
+            history.iter().map(ctx_to_rig_message).collect();
+        self.spawn_event_stream(user_id, session_id, terminal_session_id, message, rig_history)
+    }
+}
+
+/// ContextMessage → rig::completion::Message 映射(纯文本路径)。
+///
+/// 当前 ContextMessage 只有 {role, content: String},无法表达 tool 消息所需的
+/// tool_call_id + tool_name 结构。故 tool 角色退化为 user 文本,避免 rig 因
+/// tool_call/tool_result 不配对校验失败。后续 ContextMessage 结构化后修正。
+fn ctx_to_rig_message(m: &ContextMessage) -> rig::completion::Message {
+    match m.role.as_str() {
+        "system" => rig::completion::Message::system(&m.content),
+        "user" => rig::completion::Message::user(&m.content),
+        "assistant" => rig::completion::Message::assistant(&m.content),
+        "tool" => rig::completion::Message::user(format!("[tool result] {}", m.content)),
+        _ => rig::completion::Message::user(&m.content),
     }
 }

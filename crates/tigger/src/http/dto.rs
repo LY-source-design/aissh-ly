@@ -190,6 +190,14 @@ pub struct TerminalExecResponse {
     pub output: String,
 }
 
+/// exec 模式执行命令请求（复用已建立连接，独立 exec channel，不影响终端会话）
+#[derive(Debug, Deserialize)]
+pub struct TerminalExecChannelRequest {
+    #[serde(rename = "connectionId")]
+    pub connection_id: String,
+    pub command: String,
+}
+
 /// 写入终端请求
 #[derive(Debug, Deserialize)]
 pub struct TerminalWriteRequest {

@@ -2,16 +2,19 @@
 //!
 //! 职责：
 //! 1. 富化消息（调 ContextService::build_prompt_context）
-//! 2. 剪裁历史消息（留白，暂未实现）
-//! 3. 调用 domain 业务层 runner.run_stream()，把返回的 stream 注入 ctx.inner_stream
+//! 2. 剪裁历史记忆（ctx.history_memory 经 trim_history）→ 转化为 history 参数喂 EventAgent
+//!    的 run_stream_with_history（显式 history bypass rig 原生记忆）
+//! 3. 流式片段聚合为 HistoryMessage 追加到本轮消息（current_turn_messages）
 //! 4. 路由到 UserFeedbackNode 做后处理
+//! 5. 流结束后：利用本轮消息记录里程碑（detect_and_record_milestone），
+//!    并持久化长期记忆（append_messages）+ 里程碑快照（save_milestones）
 
 use std::sync::Arc;
 
 use domain::agent::model::valobj::prompt_context::PromptContextVO;
-use domain::agent::service::armory::event::{AgentEvent, AgentEventKind};
+use domain::agent::service::armory::event::AgentEvent;
 use domain::agent::service::armory::runner::AgentEventStream;
-use domain::agent::service::context::{EnrichContext, MileStoneEntry};
+use domain::agent::service::context::{EnrichContext, MemoryMessage, MileStoneEntry};
 use domain::framework::chain_of_responsibility::{
     MultiThreadStrategyRouter, NodeRegistry, StrategyHandler, StrategyMapper, StrategyRouter,
 };
@@ -20,7 +23,7 @@ use futures::channel::mpsc;
 use futures::SinkExt;
 use futures::StreamExt;
 
-use crate::context::ReActContext;
+use crate::context::{hist_to_entry, hist_to_mem, HistoryMessage, ReActContext};
 use crate::request::ReActRequest;
 
 pub struct AiCallNode {
@@ -62,48 +65,31 @@ impl MultiThreadStrategyRouter<ReActRequest, ReActContext, AgentEventStream> for
             req.session_id
         );
 
-        // ===== 1. 富化消息（调 domain ContextService::build_prompt_context）=====
         // build_prompt_context 是 async，而 do_apply 是同步签名，故用 spawn+mpsc 桥接：
-        // 在 task 内先调 build_prompt_context 得到 PromptContextVO，取 .prompt 作为最终消息，
-        // 再调 runner.run_stream，把事件通过 mpsc 推给下游。
+        // 在 task 内先富化 → 剪裁历史 → 调 run_stream_with_history → 聚合本轮消息 →
+        // 检测里程碑 → 持久化，事件通过 mpsc 推给下游。
         let (mut tx, rx) = mpsc::channel::<AgentEvent>(128);
         let runner = ctx.runner.clone();
         let context_service = ctx.context_service.clone();
+        let memory_repo = ctx.memory_repo.clone();
         let user_id = req.user_id.clone();
         let session_id = req.session_id.clone();
         let terminal_session_id = req.terminal_session_id.clone();
         let raw_message = req.message.clone();
-        // 克隆 history_message 的 Arc，供 spawn task 内追加每个流式片段聚合而成的整体消息
-        let history_message = ctx.history_message.clone();
-        // 克隆 milestone_tracker 的 Arc，供 spawn task 内本轮结束后调 detect 写入里程碑
+        // 本轮消息数组（RootNode 已注入用户原信息富化前）
+        let current_turn = ctx.current_turn_messages.clone();
+        // 历史记忆（RootNode 加载的结构化历史，ContextMessage 形态，供剪裁喂 rig）
+        let history_memory = ctx.history_memory.clone();
+        // 里程碑跟踪器（本轮 detect 写入，与 MileStoneProvider 共享）
         let tracker = ctx.milestone_tracker.clone();
 
         tokio::spawn(async move {
-            // 先把用户原始消息（未富化）追加到历史消息数组，
-            // 作为本次对话的 user 角色记录，后续流式片段依次接在后面
-            {
-                let mut guard = history_message.lock();
-                guard.push(crate::context::HistoryMessage {
-                    role: "user".into(),
-                    message: Some(raw_message.clone()),
-                    tool_info: None,
-                });
-            }
-
-            // 本轮会话检测输入：先放入 user 消息，后续每个流式片段按 kind 映射追加
-            let mut entries: Vec<MileStoneEntry> = vec![MileStoneEntry {
-                role: "user".into(),
-                message: Some(raw_message.clone()),
-                ..Default::default()
-            }];
-
+            // ===== 1. 富化消息 =====
             let pctx = EnrichContext {
                 user_id: user_id.clone(),
                 session_id: session_id.clone(),
                 terminal_session_id: terminal_session_id.clone(),
             };
-            // 调 domain 上下文服务：按 order 降序执行所有 provider 富化，
-            // 返回 PromptContextVO，当前取 .prompt 作为最终消息
             let final_vo = context_service
                 .build_prompt_context(&raw_message, &pctx)
                 .await
@@ -115,95 +101,73 @@ impl MultiThreadStrategyRouter<ReActRequest, ReActContext, AgentEventStream> for
                     PromptContextVO::new(raw_message.clone())
                 });
             let final_message = final_vo.prompt;
-
             tracing::info!(
                 "[ReAct:AiCallNode] 富化完成,最终消息:\n{}",
                 final_message
             );
 
-            // ===== 2. 剪裁历史消息（留白）=====
-            // 剪裁逻辑：从持久化存储加载会话历史，按 token 上限/相关性筛选，
-            // 写入 ctx.pruned_history（Vec<String>）。
-            // 当前留空，由 domain 层自行管理历史（runner 内部维护）。
-
-            // ===== 3. 调用 domain 业务层 run_stream =====
-            // 每个流式片段（AgentEvent）先聚合成 HistoryMessage 整体
-            // （role + message + tool_info：参数和结果），追加到 ctx.history_message，
-            // 再通过 mpsc 转发给下游节点。
-            let mut stream = runner.run_stream(
+            // ===== 2. 剪裁历史记忆 → 喂 EventAgent 带 history 的 run =====
+            // history 记录当前历史记忆的剪裁结果：先 trim_history 在 token 预算内剪裁，
+            // 再以 ContextMessage 形态传入 run_stream_with_history（EventAgent 内部映射为
+            // rig::completion::Message 并经 .history() bypass rig 原生记忆系统）
+            let trimmed = context_service.trim_history(&history_memory, 0);
+            let mut stream = runner.run_stream_with_history(
                 &user_id,
                 &session_id,
                 terminal_session_id.as_deref(),
                 final_message,
+                &trimmed,
             );
+
+            // ===== 3. 流式片段聚合为本轮消息 =====
             while let Some(ev) = stream.next().await {
-                // 把当前流式片段聚合成历史消息整体并追加到数组
-                let hm = crate::context::HistoryMessage::from(&ev);
+                let hm = HistoryMessage::from(&ev);
                 {
-                    let mut guard = history_message.lock();
+                    let mut guard = current_turn.lock();
                     guard.push(hm);
                 }
-                // 按 kind 映射为里程碑检测输入
-                if let Some(e) = entry_from_event(&ev) {
-                    entries.push(e);
-                }
                 if tx.send(ev).await.is_err() {
-                    return;
+                    return; // 上层已 drop，中止
                 }
             }
 
-            // 本轮对话结束：检测并记录里程碑（写入 tracker，供下一轮 MileStoneProvider 注入 prompt）
+            // ===== 4. 利用本轮消息记录里程碑 =====
+            let entries: Vec<MileStoneEntry> = {
+                let guard = current_turn.lock();
+                guard.iter().map(hist_to_entry).collect()
+            };
             let _ = tracker.detect_and_record_milestone(&session_id, &entries);
+
+            // ===== 5. 持久化：长期记忆 + 里程碑快照 =====
+            // a) 本轮消息（用户原信息 + ai 回复含工具调用）追加到长期记忆
+            let mem_msgs: Vec<MemoryMessage> = {
+                let guard = current_turn.lock();
+                guard.iter().map(hist_to_mem).collect()
+            };
+            if let Err(e) = memory_repo.append_messages(&session_id, &mem_msgs).await {
+                tracing::warn!(
+                    "[ReAct:AiCallNode] 持久化长期记忆失败,session_id={}: {}",
+                    session_id,
+                    e
+                );
+            }
+            // b) 当前里程碑全量快照覆盖
+            let stones = tracker.get_milestones(&session_id);
+            if let Err(e) = memory_repo.save_milestones(&session_id, &stones).await {
+                tracing::warn!(
+                    "[ReAct:AiCallNode] 持久化里程碑快照失败,session_id={}: {}",
+                    session_id,
+                    e
+                );
+            }
         });
 
         // 把 mpsc Receiver 包装为 AgentEventStream 注入 ctx.inner_stream
         ctx.inner_stream = Some(Box::pin(rx));
 
-        // ===== 4. 路由到 UserFeedbackNode（后处理 + 最终返回）=====
+        // ===== 6. 路由到 UserFeedbackNode（后处理 + 最终返回）=====
         self.router(req, ctx)
     }
 }
 
 impl_strategy_handler_for_multi_thread_router!(AiCallNode, ReActRequest, ReActContext, AgentEventStream);
-
-/// 把单个 AgentEvent 流式片段映射为里程碑检测输入（MileStoneEntry）
-///
-/// 映射规则与 HistoryMessage::from 一致：
-/// - StreamChunk → role=assistant, message=content
-/// - ToolCall    → role=assistant, tool_name+tool_args
-/// - ToolResult  → role=tool, tool_name+tool_result(output)
-/// - StepComplete→ role=assistant, message=output
-/// - Error       → role=assistant, message=error（rules 中按工具错误关键词检测）
-/// - 其他类型 → None（不入检测输入）
-fn entry_from_event(ev: &AgentEvent) -> Option<MileStoneEntry> {
-    match ev.kind {
-        AgentEventKind::StreamChunk => Some(MileStoneEntry {
-            role: "assistant".into(),
-            message: ev.content.clone(),
-            ..Default::default()
-        }),
-        AgentEventKind::ToolCall => Some(MileStoneEntry {
-            role: "assistant".into(),
-            tool_name: ev.tool_name.clone(),
-            tool_args: ev.tool_args.clone(),
-            ..Default::default()
-        }),
-        AgentEventKind::ToolResult => Some(MileStoneEntry {
-            role: "tool".into(),
-            tool_name: ev.tool_name.clone(),
-            tool_result: ev.output.clone(),
-            ..Default::default()
-        }),
-        AgentEventKind::StepComplete => Some(MileStoneEntry {
-            role: "assistant".into(),
-            message: ev.output.clone(),
-            ..Default::default()
-        }),
-        AgentEventKind::Error => Some(MileStoneEntry {
-            role: "assistant".into(),
-            message: ev.error.clone(),
-            ..Default::default()
-        }),
-        _ => None,
-    }
-}

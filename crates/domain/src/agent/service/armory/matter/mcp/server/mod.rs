@@ -9,4 +9,4 @@
 
 pub mod ssh_tool;
 
-pub use ssh_tool::build_ssh_execute_tool;
+pub use ssh_tool::{build_ssh_execute_tool, build_ssh_execute_tool_v2};

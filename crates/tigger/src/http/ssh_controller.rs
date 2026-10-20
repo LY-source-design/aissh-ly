@@ -1,8 +1,8 @@
 //! ssh_controller — SSH 连接管理 + 终端操作 HTTP 控制器
 //!
-//! 对齐 Java SshConnectionController + SshTerminalController，共 13 个端点：
+//! 对齐 Java SshConnectionController + SshTerminalController，共 14 个端点：
 //!   /api/v1/ssh — create/update/delete/get/list/connect/disconnect
-//!   /api/v1/ssh/terminal — open/exec/write/read/resize/close
+//!   /api/v1/ssh/terminal — open/exec/exec_channel/write/read/resize/close
 //!
 //! 错误码对齐 Java ResponseCode：
 //!   SUCCESS="0000" / UN_ERROR="0001" / ILLEGAL_PARAMETER="0002"
@@ -63,6 +63,8 @@ pub fn ssh_routes() -> Router<AppState> {
         // SSH 终端操作
         .route("/api/v1/ssh/terminal/open", post(open_terminal))
         .route("/api/v1/ssh/terminal/exec", post(exec_command))
+        // exec 模式：复用连接开独立 exec channel，不影响终端会话输入输出流
+        .route("/api/v1/ssh/terminal/exec_channel", post(exec_command_channel))
         .route("/api/v1/ssh/terminal/write", post(write_terminal))
         .route("/api/v1/ssh/terminal/read", get(read_terminal))
         .route("/api/v1/ssh/terminal/resize", post(resize_terminal))
@@ -412,7 +414,36 @@ async fn exec_command(
     }
 }
 
-/// 10. 写入终端
+/// 10. 执行命令（exec 模式）
+///
+/// 复用 connectionId 对应的已建立 SSH 连接，新开独立 exec channel（无 PTY）执行，
+/// 不经过任何终端会话的输出缓冲区，与终端模式的输入输出流互不影响。
+async fn exec_command_channel(
+    State(state): State<AppState>,
+    Json(req): Json<TerminalExecChannelRequest>,
+) -> impl IntoResponse {
+    match state
+        .ssh_terminal_service
+        .execute_command_exec(&req.connection_id, &req.command)
+        .await
+    {
+        Ok(output) => Json(ApiResponse::ok(TerminalExecResponse { output })).into_response(),
+        Err(e) => {
+            let msg = e.to_string();
+            if is_param_error(&msg) {
+                Json(ApiResponse::<TerminalExecResponse>::err("0002", msg)).into_response()
+            } else {
+                Json(ApiResponse::<TerminalExecResponse>::err(
+                    "0001",
+                    format!("执行命令失败: {}", msg),
+                ))
+                .into_response()
+            }
+        }
+    }
+}
+
+/// 10b. 写入终端
 async fn write_terminal(
     State(state): State<AppState>,
     Json(req): Json<TerminalWriteRequest>,

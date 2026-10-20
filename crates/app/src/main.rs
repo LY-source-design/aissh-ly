@@ -6,16 +6,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_runtime::AIAgentReActService;
-use domain::agent::service::armory::matter::mcp::server::build_ssh_execute_tool;
+use domain::agent::service::armory::matter::mcp::server::build_ssh_execute_tool_v2;
 use domain::agent::service::armory::matter::skills::SkillLoaderConfig;
 use domain::agent::service::armory::{ArmoryFactory, ArmoryService};
 use domain::agent::AgentConfigRepository;
+use domain::agent::SessionMemoryRepository;
 use domain::ssh::{
-    SshConnectionRepository, SshConnectionService, SshSessionPort, SshTerminalService,
+    SshConnectionRepository, SshConnectionService, SshExecPort, SshSessionPort, SshTerminalService,
     TerminalSessionPort,
 };
-use infrastructure::adapter::port::ssh::{RusshSessionPort, RusshTerminalPort};
+use infrastructure::adapter::port::ssh::{RusshExecPort, RusshSessionPort, RusshTerminalPort};
 use infrastructure::adapter::repository::ssh::{default_db_path, SqliteSshConnectionRepository};
+use infrastructure::adapter::repository::session_memory::SqliteSessionMemoryRepository;
 use infrastructure::adapter::repository::config_yml::YamlAgentConfigRepository;
 use tigger::{AppState, router};
 use tracing::{error, info};
@@ -82,8 +84,11 @@ async fn main() {
     let ssh_repo: Arc<dyn SshConnectionRepository> = Arc::new(ssh_repo);
     let session_port = Arc::new(RusshSessionPort::new());
     let terminal_port = Arc::new(RusshTerminalPort::new(session_port.clone()));
+    // exec 端口与终端端口共享同一批已连接会话（复用连接，channel 互相独立）
+    let exec_port = Arc::new(RusshExecPort::new(session_port.clone()));
     let session_port_dyn: Arc<dyn SshSessionPort> = session_port;
     let terminal_port_dyn: Arc<dyn TerminalSessionPort> = terminal_port;
+    let exec_port_dyn: Arc<dyn SshExecPort> = exec_port;
 
     let ssh_connection_service = Arc::new(SshConnectionService::new(
         ssh_repo,
@@ -92,15 +97,30 @@ async fn main() {
     let ssh_terminal_service = Arc::new(SshTerminalService::new(
         session_port_dyn,
         terminal_port_dyn,
+        exec_port_dyn,
     ));
     info!("🔧 SSH 服务装配完成");
+
+    // === Step 2.5b: 长期记忆 + 里程碑快照仓储(复用同一 aissh.db,不同表) ===
+    // 供 RootNode 加载历史记忆/快照、AiCallNode 持久化本轮消息/快照、MileStoneProvider 兜底加载
+    let memory_repo = match SqliteSessionMemoryRepository::open(&db_path).await {
+        Ok(repo) => repo,
+        Err(e) => {
+            error!("❌ 长期记忆数据库初始化失败: {}", e);
+            return;
+        }
+    };
+    let memory_repo: Arc<dyn SessionMemoryRepository> = Arc::new(memory_repo);
+    info!("📂 长期记忆/里程碑快照仓储已初始化: {}", db_path.display());
 
     // === Step 2.6: 注册 local MCP 工具(在装配 agent 前) ===
     // sshExecute 对应 ssh-agent.yml 中 tool-mcp-list.local.name
     // 装配期 init_local_tools 会按名从 LocalToolRegistry clone 一份 DynamicTool
+    // 注册 marker 完成判定版(超时由模型经 timeoutSeconds 自选);
+    // 旧版稳定轮询工具 build_ssh_execute_tool 保留在代码中但不再注册
     factory.local_tool_registry().register(
         "sshExecute",
-        build_ssh_execute_tool(ssh_terminal_service.clone()),
+        build_ssh_execute_tool_v2(ssh_terminal_service.clone()),
     );
     info!(
         "🔧 local 工具注册完成: LocalToolRegistry 共 {} 个",
@@ -133,7 +153,10 @@ async fn main() {
         ),
     ));
     context_service_inner.register(Box::new(
-        domain::agent::service::context::MileStoneProvider::new(milestone_tracker.clone()),
+        domain::agent::service::context::MileStoneProvider::new(
+            milestone_tracker.clone(),
+            memory_repo.clone(),
+        ),
     ));
     let context_service = Arc::new(context_service_inner);
 
@@ -143,6 +166,7 @@ async fn main() {
         factory.agent_registry().clone(),
         context_service,
         milestone_tracker,
+        memory_repo,
     ));
 
     // === Step 4: 构建 AppState + 启动 axum ===

@@ -144,6 +144,17 @@ impl SshConnectionConfig {
     }
 }
 
+/// 命令执行结果（UUID marker 完成判定模式）
+#[derive(Debug, Clone)]
+pub struct CommandExecResult {
+    /// 清理后的命令输出（已去除命令回显 / prompt / ANSI / marker 行）
+    pub output: String,
+    /// 远程退出码（随 marker 解析得到；超时未收到 marker 时为 None）
+    pub exit_code: Option<i32>,
+    /// 是否超时（true 时命令可能仍在远程继续执行，后续命令存在交错风险）
+    pub timed_out: bool,
+}
+
 /// 终端会话实体（对齐 Java TerminalSessionEntity，仅内存态，不落库）
 #[derive(Debug, Clone)]
 pub struct TerminalSession {

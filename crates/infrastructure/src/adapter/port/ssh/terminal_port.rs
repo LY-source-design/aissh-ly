@@ -8,8 +8,11 @@
 //! - reader task 消费 channel 读半部，持续把 Data/ExtendedData 累积到输出缓冲区
 //! - `read` 为消费语义（drain），与前端轮询模型对齐；`execute_command_and_wait` 从独立的
 //!   起始 offset 快照输出，不受前端轮询消费影响（对齐 Java 的 aiCommandBuffers 机制）
-//! - 命令完成判定：输出稳定（连续 N 次轮询无新数据）+ 尾部 prompt 标记（$ # %），
+//! - 命令完成判定（稳定轮询模式）：输出稳定（连续 N 次轮询无新数据）+ 尾部 prompt 标记（$ # %），
 //!   或输出长时间稳定，或以 timeoutMs 兜底（对齐 Java stableCount 机制）
+//! - 命令完成判定（marker 模式）：命令后追加 `echo "<uuid marker>:$?"`，marker 的
+//!   执行结果行出现即命令**确定**结束，无静默期误判，并带回远程退出码
+//!   （见 execute_command_with_marker）
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,6 +26,7 @@ use russh::client::Msg;
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Pty};
 use uuid::Uuid;
 
+use domain::ssh::entity::CommandExecResult;
 use domain::ssh::port::TerminalSessionPort;
 
 use super::session_port::RusshSessionPort;
@@ -39,8 +43,11 @@ const POLL_INTERVAL_MS: u64 = 100;
 /// 连续无新数据的轮询次数视为输出稳定（对齐 Java STABLE_THRESHOLD 3）
 const STABLE_THRESHOLD: u32 = 3;
 
-/// 无 prompt 时放宽的稳定次数阈值（对齐 Java STABLE_THRESHOLD * 3）
-const STABLE_THRESHOLD_NO_PROMPT: u32 = 9;
+/// 无 prompt 时放宽的稳定次数阈值。
+/// Java 侧为 9（900ms），但 yum install/dnf/apt 等命令在解析依赖阶段
+/// 可能 1-2 秒不输出任何内容，9 次太短会误判为完成（只回显命令、没执行输出），
+/// 此处放宽到 60（6 秒）以兼容慢启动命令，仍由 timeout_ms（默认 30s）兜底
+const STABLE_THRESHOLD_NO_PROMPT: u32 = 60;
 
 /// prompt 检测标记（对齐 Java PROMPT_MARKERS）
 const PROMPT_MARKERS: [&str; 3] = ["$", "#", "%"];
@@ -405,13 +412,122 @@ impl TerminalSessionPort for RusshTerminalPort {
         let raw = String::from_utf8_lossy(&snapshot).to_string();
         let result = clean_command_output(&raw, command);
 
+        // 调试用：dump raw 的实际字节（含不可见字符的转义形式），
+        // 用来判断 shell 是否真的执行了命令，还是只回显了命令文本
+        let raw_debug = raw.replace('\r', "\\r").replace('\n', "\\n").replace('\t', "\\t");
         tracing::info!(
-            "命令执行完成 sessionId={} rawLength={} resultLength={}",
+            "命令执行完成 sessionId={} rawLength={} resultLength={} rawDump={:?}",
             session_id,
             raw.len(),
-            result.len()
+            result.len(),
+            raw_debug,
         );
         Ok(result)
+    }
+
+    /// 执行命令并等待 UUID marker 出现（marker 完成判定模式）
+    ///
+    /// 与 [`execute_command_and_wait`]（稳定轮询判定）的区别：
+    /// - 向 PTY 写入 `命令\necho "<marker>:$?"`，轮询到 marker 的执行结果行
+    ///   （`<marker>:<退出码>`）即命令**确定**结束，不存在输出静默期误判；
+    /// - 退出码随 marker 一并解析，调用方无需靠输出文本猜测成败；
+    /// - 超时未收到 marker 时返回已积累的部分输出，`timed_out=true`
+    ///   （命令可能仍在远程执行，调用方需知晓交错风险）。
+    async fn execute_command_with_marker(
+        &self,
+        session_id: &str,
+        command: &str,
+        marker: &str,
+        timeout_ms: u64,
+    ) -> Result<CommandExecResult> {
+        let rt = self.runtime(session_id)?;
+        if rt.closed.load(Ordering::SeqCst) {
+            bail!("终端会话已关闭 sessionId={session_id}");
+        }
+
+        // 1. 记录命令输出起始 offset（独立于前端 read 的消费位）
+        let start = rt.output.lock().len();
+
+        // 2. 写入命令 + marker 回显。
+        //    用换行分隔而非 `;` 拼接：heredoc 等多行命令下 `;` 会破坏命令结构，
+        //    换行可保证 marker 的 echo 在命令之后执行（命令失败也会执行到）。
+        //    `echo "<marker>:$?"` 中的 $? 捕获上一条命令（即目标命令）的退出码。
+        let sep = if command.ends_with('\n') { "" } else { "\n" };
+        let payload = format!("{command}{sep}echo \"{marker}:$?\"\n");
+        rt.write_half
+            .data(payload.as_bytes())
+            .await
+            .with_context(|| format!("写入命令失败 sessionId={session_id}"))?;
+        tracing::info!(
+            "marker 命令已写入 sessionId={} command={}",
+            session_id,
+            command
+        );
+
+        // 3. 轮询等待 marker 执行结果行出现
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let mut timed_out = true;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            // channel 被服务端关闭时提前失败，避免干等满超时
+            if rt.closed.load(Ordering::SeqCst) {
+                bail!("终端会话已断开 sessionId={session_id}");
+            }
+            tokio::time::sleep(Duration::from_millis(
+                POLL_INTERVAL_MS.min(remaining.as_millis() as u64),
+            ))
+            .await;
+
+            let snapshot = rt.output.lock().snapshot_from(start);
+            if find_marker_output(&snapshot, marker).is_some() {
+                timed_out = false;
+                break;
+            }
+        }
+
+        // 4. 收集结果：截断到 marker 行之前并解析退出码，再清理回显/prompt/ANSI
+        let snapshot = rt.output.lock().snapshot_from(start);
+        let raw = String::from_utf8_lossy(&snapshot).to_string();
+        // marker 回显行（键入的 echo 命令本身）不属于命令输出，剔除
+        let strip_marker_lines = |text: &str| -> String {
+            text.lines()
+                .filter(|line| !line.contains(marker))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let (exit_code, output) = match find_marker_output(&snapshot, marker) {
+            // marker 行之前是命令输出；其后只可能是 prompt 噪声，一并截掉
+            // （line_start 为字节偏移，切 snapshot 后再做 UTF-8 宽松转换）
+            Some((line_start, code)) => {
+                let truncated = String::from_utf8_lossy(&snapshot[..line_start]).to_string();
+                (
+                    Some(code),
+                    clean_command_output(&strip_marker_lines(&truncated), command),
+                )
+            }
+            // 超时：未收到 marker，返回部分输出（命令可能仍在执行）
+            None => (
+                None,
+                clean_command_output(&strip_marker_lines(&raw), command),
+            ),
+        };
+
+        tracing::info!(
+            "marker 命令执行完成 sessionId={} timedOut={} exitCode={:?} outputLength={}",
+            session_id,
+            timed_out,
+            exit_code,
+            output.len()
+        );
+        Ok(CommandExecResult {
+            output,
+            exit_code,
+            timed_out,
+        })
     }
 
     /// 调整终端大小
@@ -466,6 +582,48 @@ fn contains_prompt(output: &str) -> bool {
         .unwrap_or(0);
     let tail = &output[tail_start..];
     PROMPT_MARKERS.iter().any(|m| tail.contains(m))
+}
+
+/// 在原始输出字节中定位 marker 的执行结果行
+///
+/// 返回 `(marker 行起始字节偏移, 退出码)`。PTY 回显会让输出中出现两种含 marker 的文本：
+/// - 键入回显行：`echo "__MARKER__:$?"`（冒号后是字面 `$?`，非数字，跳过）
+/// - 执行结果行：`__MARKER__:0`（冒号后是数字，命中）
+fn find_marker_output(raw: &[u8], marker: &str) -> Option<(usize, i32)> {
+    let needle = marker.as_bytes();
+    if needle.is_empty() {
+        return None;
+    }
+    let mut from = 0;
+    while let Some(abs) = raw[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|i| from + i)
+    {
+        from = abs + needle.len();
+        // 冒号后必须紧跟数字才是执行结果（回显行是 `:$?`）
+        let rest = &raw[from..];
+        if rest.first() != Some(&b':') {
+            continue;
+        }
+        let digits: String = rest[1..]
+            .iter()
+            .take_while(|&&b| b.is_ascii_digit())
+            .map(|&b| b as char)
+            .collect();
+        if digits.is_empty() {
+            continue;
+        }
+        let code = digits.parse().unwrap_or(-1);
+        // 行的起始偏移（供调用方截断输出）：向前找最近的换行
+        let line_start = raw[..abs]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        return Some((line_start, code));
+    }
+    None
 }
 
 /// 清理命令输出（对齐 Java cleanCommandOutput）：
@@ -558,4 +716,42 @@ fn is_prompt_line(line: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MARKER: &str = "__AISSH_DONE_abc123__";
+
+    #[test]
+    fn marker_hits_execution_result_line() {
+        // 典型 PTY 输出：回显行(命令) + 回显行(echo) + 执行结果行 + prompt
+        let raw = b"root@host:~# ls -l\r\nroot@host:~# echo \"__AISSH_DONE_abc123__:$?\"\r\n__AISSH_DONE_abc123__:0\r\nroot@host:~# ";
+        let (line_start, code) = find_marker_output(raw, MARKER).expect("应命中 marker");
+        assert_eq!(code, 0);
+        // 截断后不应再包含 marker 执行结果行
+        let truncated = String::from_utf8_lossy(&raw[..line_start]).to_string();
+        assert!(!truncated.contains("__AISSH_DONE_abc123__:0"));
+        assert!(truncated.contains("ls -l"));
+    }
+
+    #[test]
+    fn marker_skips_echo_line_only() {
+        // 只有键入回显、命令还没执行完（超时场景）时不应命中
+        let raw = b"root@host:~# echo \"__AISSH_DONE_abc123__:$?\"\r\n";
+        assert!(find_marker_output(raw, MARKER).is_none());
+    }
+
+    #[test]
+    fn marker_captures_nonzero_exit_code() {
+        let raw = b"bash: foo: command not found\r\n__AISSH_DONE_abc123__:127\r\n$ ";
+        let (_, code) = find_marker_output(raw, MARKER).expect("应命中 marker");
+        assert_eq!(code, 127);
+    }
+
+    #[test]
+    fn marker_not_present() {
+        assert!(find_marker_output(b"total 8\r\ndrwxr-xr-x 2 root root 4096\r\n", MARKER).is_none());
+    }
 }

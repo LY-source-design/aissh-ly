@@ -3,7 +3,9 @@
 //! 职责：
 //! - sessionCache：session_id -> TerminalSession 内存缓存（对齐 Java ConcurrentHashMap）
 //! - 打开/执行/读写/调整大小/关闭 终端会话的业务规则编排
-//! - 底层 channel 管理委托基础设施层（TerminalSessionPort），并依赖 SshSessionPort 校验连接状态
+//! - exec 模式：复用已建立连接开独立 exec channel 执行单命令，不影响终端输入输出流
+//! - 底层 channel 管理委托基础设施层（TerminalSessionPort / SshExecPort），
+//!   并依赖 SshSessionPort 校验连接状态
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -12,25 +14,34 @@ use anyhow::{bail, Result};
 use parking_lot::Mutex;
 use uuid::Uuid;
 
-use crate::ssh::entity::TerminalSession;
-use crate::ssh::port::{SshSessionPort, TerminalSessionPort};
+use crate::ssh::entity::{CommandExecResult, TerminalSession};
+use crate::ssh::port::{SshExecPort, SshSessionPort, TerminalSessionPort};
 
 /// SSH 终端领域服务
 pub struct SshTerminalService {
     session_port: Arc<dyn SshSessionPort>,
     terminal_port: Arc<dyn TerminalSessionPort>,
+    /// exec 通道端口（复用同一批已建立连接，与终端 channel 互相独立）
+    exec_port: Arc<dyn SshExecPort>,
     /// 会话缓存（对齐 Java sessionCache）
     session_cache: Mutex<HashMap<String, TerminalSession>>,
 }
+
+/// 单条命令超时下限（毫秒）
+const COMMAND_TIMEOUT_MIN_MS: u64 = 1_000;
+/// 单条命令超时上限（毫秒，10 分钟）：模型自选超时，但域层需设硬上限防干占会话
+const COMMAND_TIMEOUT_MAX_MS: u64 = 600_000;
 
 impl SshTerminalService {
     pub fn new(
         session_port: Arc<dyn SshSessionPort>,
         terminal_port: Arc<dyn TerminalSessionPort>,
+        exec_port: Arc<dyn SshExecPort>,
     ) -> Self {
         SshTerminalService {
             session_port,
             terminal_port,
+            exec_port,
             session_cache: Mutex::new(HashMap::new()),
         }
     }
@@ -103,6 +114,72 @@ impl SshTerminalService {
             output.len()
         );
         Ok(output)
+    }
+
+    /// 执行命令（exec 模式）
+    ///
+    /// 与 [`execute_command`](Self::execute_command)（交互 shell 模式）的区别：
+    /// - 复用已建立的 SSH 连接，新开独立 exec channel（无 PTY），不经过终端会话；
+    /// - 不读写 session_cache 与终端输出缓冲区，完全不影响终端模式的输入输出流；
+    /// - stdout/stderr 合并返回，channel 读完即关。
+    pub async fn execute_command_exec(&self, connection_id: &str, command: &str) -> Result<String> {
+        // 1. 校验 SSH 连接已建立（复用原连接，不新建）
+        if !self.session_port.is_connected(connection_id).await {
+            bail!("SSH连接未建立，请先连接");
+        }
+
+        // 2. 走独立 exec channel 执行，超时 30s（与 execute_command 一致）
+        let output = self
+            .exec_port
+            .exec_command(connection_id, command, 30_000)
+            .await?;
+
+        tracing::debug!(
+            "exec 命令执行完成 connectionId={} outputLength={}",
+            connection_id,
+            output.len()
+        );
+        Ok(output)
+    }
+
+    /// 执行命令（UUID marker 完成判定）
+    ///
+    /// 与 [`execute_command`](Self::execute_command)（稳定轮询判定）的区别：
+    /// - 生成唯一 marker 随命令一并下发，marker 出现即命令**确定**结束，
+    ///   不存在输出静默期被误判为完成的问题；
+    /// - 超时由调用方按命令预计耗时传入，域层钳制在 [1s, 10min]；
+    /// - 返回结构化结果：输出 + 远程退出码 + 是否超时。
+    pub async fn execute_command_with_marker(
+        &self,
+        session_id: &str,
+        command: &str,
+        timeout_ms: u64,
+    ) -> Result<CommandExecResult> {
+        // 1. 校验会话
+        self.ensure_active(session_id).await?;
+
+        // 2. 钳制超时（业务规则：模型按命令耗时自选，但必须有上下限）
+        let timeout_ms = timeout_ms.clamp(COMMAND_TIMEOUT_MIN_MS, COMMAND_TIMEOUT_MAX_MS);
+
+        // 3. 生成唯一 marker 并委托底层执行
+        let marker = format!("__AISSH_DONE_{}__", Uuid::new_v4().simple());
+        let result = self
+            .terminal_port
+            .execute_command_with_marker(session_id, command, &marker, timeout_ms)
+            .await?;
+
+        // 4. 更新活跃时间
+        if let Some(session) = self.session_cache.lock().get_mut(session_id) {
+            session.touch();
+        }
+
+        tracing::debug!(
+            "marker 命令执行完成 sessionId={} timedOut={} exitCode={:?}",
+            session_id,
+            result.timed_out,
+            result.exit_code
+        );
+        Ok(result)
     }
 
     /// 读取终端输出（对齐 Java SshTerminalService#readTerminal）

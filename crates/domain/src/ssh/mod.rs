@@ -9,7 +9,10 @@ pub mod port;
 pub mod service;
 
 pub use entity::{
-    AuthType, ConnectionStatus, SshConnection, SshConnectionConfig, TerminalSession,
+    AuthType, CommandExecResult, ConnectionStatus, SshConnection, SshConnectionConfig,
+    TerminalSession,
 };
-pub use port::{SshConnectionRepository, SshSessionPort, TerminalSessionPort};
+pub use port::{
+    SshConnectionRepository, SshExecPort, SshSessionPort, TerminalSessionPort,
+};
 pub use service::{SshConnectionService, SshTerminalService};

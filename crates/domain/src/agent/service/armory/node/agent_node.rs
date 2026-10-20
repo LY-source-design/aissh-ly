@@ -19,6 +19,7 @@
 // Skills 依旧绑定客户端:装配期一次性挂入 rig Agent 的 ToolServer,随 agent 注册表走,运行期不可变。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use rig::client::AgentClientExt;
 
@@ -113,16 +114,19 @@ impl MultiThreadStrategyRouter<ArmoryCommandEntity, ArmoryDynamicContext, AiAgen
             let base_builder = openai_client
                 .agent(model_name)
                 .preamble(&agent_cfg.instruction)
-                .default_max_turns(5);
+                .default_max_turns(150);
+
+            // 单次 MCP 工具调用超时:30 分钟(下载/大文件处理等耗时场景)
+            let mcp_timeout = Duration::from_secs(1800);
 
             // 按工具来源分三条路径(rig typestate 类型不同,需要首个工具调用完成状态转换)
             let rig_agent = if total_mcp_tools > 0 {
-                // 路径 A: 有 MCP 工具 → 首个 .rmcp_tools() 完成 NoToolConfig→WithBuilderTools 转换
+                // 路径 A: 有 MCP 工具 → 首个 .rmcp_tools_with_timeout() 完成 NoToolConfig→WithBuilderTools 转换
                 let mut builder = base_builder
-                    .rmcp_tools(mcp_bundles[0].0.clone(), mcp_bundles[0].1.clone());
+                    .rmcp_tools_with_timeout(mcp_bundles[0].0.clone(), mcp_bundles[0].1.clone(), mcp_timeout);
                 for (tools, peer) in mcp_bundles.iter().skip(1) {
                     if !tools.is_empty() {
-                        builder = builder.rmcp_tools(tools.clone(), peer.clone());
+                        builder = builder.rmcp_tools_with_timeout(tools.clone(), peer.clone(), mcp_timeout);
                     }
                 }
                 // 合并 skills + local 工具(均为 DynamicTool,走同一通道)

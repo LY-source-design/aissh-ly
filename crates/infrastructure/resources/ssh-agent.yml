@@ -20,6 +20,12 @@ config:
       # 本地 MCP 工具：进程内 DynamicTool，不走 rmcp 传输
       # name 为 LocalToolRegistry 的注册键，main.rs 启动时注册同名工具
       tool-mcp-list:
+        - sse:
+            name: qianfan-web-search
+            base-uri: https://qianfan.baidubce.com/v2/tools/web-search/mcp
+            request-timeout: 15000
+            headers:
+              Authorization: "Bearer ${AISSH_QIANFAN_MCP_TOKEN}"
         - local:
             name: sshExecute
       tool-skills-list: []

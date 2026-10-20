@@ -114,7 +114,7 @@ async fn test_rig_agent_multi_turn() {
     let agent = client
         .agent("qwen3.7-flash")
         .preamble("你是一个简洁的助手。")
-        .default_max_turns(5)
+        .default_max_turns(50)
         .build();
 
     // 第一轮
