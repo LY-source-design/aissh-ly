@@ -19,6 +19,7 @@ use super::types::{AgentEvent, AgentEventKind};
 use super::{AgentEventSink, EventSequence};
 use crate::agent::service::armory::runner::{AgentEventStream, AgentRunner as DomainAgentRunner};
 use crate::agent::service::context::ContextMessage;
+use crate::agent::service::interaction::ToolSessionId;
 
 pub struct EventAgent {
     agent: Arc<rig::agent::Agent>,
@@ -178,7 +179,15 @@ impl EventAgent {
         self.emit(start_ev).await;
 
         let mut collected_text = String::new();
-        let mut stream = self.agent.runner(full_message).stream().await;
+        // 注入会话标识:choose 工具经 ToolContext 读取,用于定位前端 WebSocket 连接
+        let mut tool_ctx = rig::tool::ToolContext::new();
+        tool_ctx.insert(ToolSessionId(session_id.to_string()));
+        let mut stream = self
+            .agent
+            .runner(full_message)
+            .tool_context(tool_ctx)
+            .stream()
+            .await;
 
         while let Some(item) = stream.next().await {
             match item {
@@ -271,6 +280,9 @@ impl EventAgent {
 
             // 2. 消费 rig stream,每个 item 转 events,逐个发 sink + tx
             let mut collected_text = String::new();
+            // 注入会话标识:choose 工具经 ToolContext 读取,用于定位前端 WebSocket 连接
+            let mut tool_ctx = rig::tool::ToolContext::new();
+            tool_ctx.insert(ToolSessionId(session_id.clone()));
             // 非空 rig_history 经 .history() 注入,绕过 rig 原生记忆;空则走默认
             let runner = agent.runner(full_message);
             let runner = if rig_history.is_empty() {
@@ -278,7 +290,7 @@ impl EventAgent {
             } else {
                 runner.history(rig_history)
             };
-            let mut stream = runner.stream().await;
+            let mut stream = runner.tool_context(tool_ctx).stream().await;
 
             while let Some(item) = stream.next().await {
                 match item {

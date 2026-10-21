@@ -12,8 +12,10 @@ use std::sync::Arc;
 use domain::agent::service::armory::event::{AgentEvent, AgentEventKind, AgentEventSink, EventSequence, NoopSink};
 use domain::agent::service::armory::runner::AgentEventStream;
 use domain::agent::service::context::{ContextService, MileStoneTracker, SessionMemoryRepository};
-use domain::agent::AgentRegistry;
-use domain::framework::chain_of_responsibility::{NodeRegistry, StrategyRouter, panic_handler};
+use domain::agent::{AgentRegistry, MemoryMessage, SessionMeta};
+use domain::framework::chain_of_responsibility::{
+    NodeRegistry, StrategyHandler, StrategyRouter, panic_handler,
+};
 use futures::channel::mpsc;
 use futures::SinkExt;
 
@@ -90,6 +92,29 @@ impl AIAgentReActService {
             .await
     }
 
+    /// 查询指定会话的历史记忆消息（时间正序，最多 limit 条）
+    ///
+    /// 只读入口：由 trigger 层历史会话查询接口调用，直接透传 domain 仓储的
+    /// `load_recent_messages`，不改动任何写入逻辑。
+    pub async fn query_session_messages(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<MemoryMessage>> {
+        self.memory_repo.load_recent_messages(session_id, limit).await
+    }
+
+    /// 查询某用户的所有会话元数据（按最近活跃时间倒序）
+    ///
+    /// 只读入口：供 trigger 层"会话列表"接口调用，透传 domain 仓储的
+    /// `list_sessions_by_user`。
+    pub async fn list_sessions_by_user(
+        &self,
+        user_id: &str,
+    ) -> anyhow::Result<Vec<SessionMeta>> {
+        self.memory_repo.list_sessions_by_user(user_id).await
+    }
+
     /// 流式对话：走责任链 → RootNode → AiCallNode → UserFeedbackNode
     pub fn chat_stream(&self, req: ReActRequest) -> AgentEventStream {
         // 找不到 agent → 返回一个只发 Error 事件的 stream（参考 EventAgent spawn+mpsc）
@@ -109,7 +134,13 @@ impl AIAgentReActService {
             self.memory_repo.clone(),
         );
 
-        self.root.router(req, ctx)
+        // 必须经 StrategyHandler::apply 进入责任链：
+        // RootNode 用 impl_strategy_handler_for_multi_thread_router! 宏生成
+        // StrategyHandler::apply（= multi_thread + do_apply），其 do_apply 负责
+        // 加载历史记忆、记录 user 原消息，再 router 到 AiCallNode。
+        // 若走 StrategyRouter::router/apply，会直接跳到下一个节点，
+        // 导致 RootNode 的初始化被整体跳过（user 消息不落库、历史不加载）。
+        StrategyHandler::apply(&*self.root, req, ctx)
     }
 
     /// 未注册 agent 的错误流（spawn task 推一个 Error 事件后 close）

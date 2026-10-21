@@ -17,6 +17,8 @@ pub use service::armory::{ArmoryDynamicContext, ArmoryFactory, ArmoryService, Ag
 pub use service::armory::event::{AgentEvent, AgentEventKind};
 pub use service::context::{
     ContextProvider, ContextService, EnrichContext, MemoryMessage, MileStoneProvider,
-    MileStoneTracker, SessionMemoryRepository, SystemInfoContextProvider,
+    MileStoneTracker, SessionMemoryRepository, SessionMeta, SystemInfoContextProvider,
 };
 pub use model::valobj::prompt_context::PromptContextVO;
+pub use service::interaction::{ChooseRequest, ChooseResponse, ToolSessionId, UiChoiceChannel};
+pub use service::waiter_service::WaiterService;

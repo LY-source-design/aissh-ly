@@ -18,7 +18,7 @@ pub mod reducer;
 pub mod service;
 pub mod tracker;
 
-pub use memory::{MemoryMessage, SessionMemoryRepository};
+pub use memory::{MemoryMessage, SessionMemoryRepository, SessionMeta};
 pub use provider::milestone::MileStoneProvider;
 pub use provider::system_info::SystemInfoContextProvider;
 pub use provider::{ContextProvider, EnrichContext};

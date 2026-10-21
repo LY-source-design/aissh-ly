@@ -4,4 +4,5 @@
 pub mod http;
 
 pub use http::agent_controller::AppState;
+pub use http::ui_tool_socket::UiSocketHub;
 pub use http::router;

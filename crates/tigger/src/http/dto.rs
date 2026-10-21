@@ -99,6 +99,59 @@ pub struct ChatResponse {
 }
 
 // ============================================================================
+// 历史会话查询 DTO（查询指定 sessionId 的长期记忆消息）
+// ============================================================================
+
+/// 历史会话查询参数
+#[derive(Debug, Deserialize)]
+pub struct SessionHistoryQuery {
+    #[serde(rename = "sessionId", default)]
+    pub session_id: Option<String>,
+    /// 返回条数上限（缺省/0 用默认值，按时间正序返回）
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// 历史会话单条消息
+#[derive(Debug, Serialize)]
+pub struct SessionHistoryMessageResponse {
+    /// 角色：user / assistant / tool / system
+    pub role: String,
+    /// 文本内容（工具调用/结果时可为空）
+    pub content: String,
+    #[serde(rename = "toolName", skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(rename = "toolArgs", skip_serializing_if = "Option::is_none")]
+    pub tool_args: Option<String>,
+    #[serde(rename = "toolResult", skip_serializing_if = "Option::is_none")]
+    pub tool_result: Option<String>,
+}
+
+/// 会话清单查询参数（按用户列出其所有会话）
+#[derive(Debug, Deserialize)]
+pub struct SessionListQuery {
+    #[serde(rename = "userId", default)]
+    pub user_id: Option<String>,
+}
+
+/// 会话清单条目
+#[derive(Debug, Serialize)]
+pub struct SessionMetaResponse {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    #[serde(rename = "userId")]
+    pub user_id: String,
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+    /// 会话标题（首轮用户问题前缀截断）
+    pub title: String,
+    #[serde(rename = "createdAt", skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(rename = "updatedAt", skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+// ============================================================================
 // SSH 连接管理 DTO（对齐 Java SshConnectionRequestDTO / SshConnectionResponseDTO）
 // ============================================================================
 

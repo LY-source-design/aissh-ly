@@ -4,9 +4,10 @@
 //! rusqlite 同步库，所有 DB 操作经 `tokio::task::spawn_blocking` 包裹，
 //! 连接以 `Arc<Mutex<Connection>>` 共享（单写者串行化），WAL 模式读写不串行。
 //!
-//! 两张表：
+//! 三张表：
 //! - `session_memory`：长期记忆（按 session 追加用户原信息 + ai 回复含工具调用）
 //! - `session_milestone_snapshot`：里程碑快照（按 session 全量覆盖，重启回填内存）
+//! - `session_meta`：会话元数据（归属 + 标题，按用户列会话清单）
 
 use std::path::Path;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, Row};
 
 use domain::agent::service::context::{
-    MemoryMessage, MileStone, MileStoneType, SessionMemoryRepository, TriggerSource,
+    MemoryMessage, MileStone, MileStoneType, SessionMemoryRepository, SessionMeta, TriggerSource,
 };
 
 /// 建表迁移（幂等，与 ssh 仓储同库）
@@ -36,6 +37,14 @@ CREATE TABLE IF NOT EXISTS session_memory (
 );
 CREATE INDEX IF NOT EXISTS idx_session_memory_sid_seq ON session_memory(session_id, seq DESC);
 
+-- 存量脏数据清理（幂等，随时间自然成为 no-op）：
+-- 1) role 非法（旧 bug：StepStart/CompletionCall 落成 role='' 空壳）
+-- 2) 无正文且无任何工具载荷（空 assistant 行 / ToolResult 字段错配产生的空壳 tool 行）
+-- 保留：真 user/assistant 文本行、ToolCall 行（tool_args 非空）、ToolResult 行（tool_result 非空）
+DELETE FROM session_memory
+ WHERE role NOT IN ('user', 'assistant', 'tool', 'system')
+    OR (content = '' AND tool_args IS NULL AND tool_result IS NULL);
+
 CREATE TABLE IF NOT EXISTS session_milestone_snapshot (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id   TEXT NOT NULL,
@@ -51,6 +60,17 @@ CREATE TABLE IF NOT EXISTS session_milestone_snapshot (
     updated_at   TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX IF NOT EXISTS idx_milestone_sid ON session_milestone_snapshot(session_id);
+
+-- 会话元数据表：首轮对话写入归属(user/agent)+标题(首个问题前缀),后续轮仅刷新 updated_at
+CREATE TABLE IF NOT EXISTS session_meta (
+    session_id TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL,
+    agent_id   TEXT NOT NULL,
+    title      TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_session_meta_user ON session_meta(user_id, updated_at DESC);
 "#;
 
 /// 长期记忆 + 里程碑快照 SQLite 仓储
@@ -117,6 +137,18 @@ fn row_to_milestone(row: &Row<'_>) -> Result<MileStone> {
         turn: turn as usize,
         confidence: row.get("confidence")?,
         tool_name: row.get("tool_name")?,
+    })
+}
+
+/// session_meta 行 → SessionMeta
+fn row_to_session_meta(row: &Row<'_>) -> Result<SessionMeta> {
+    Ok(SessionMeta {
+        session_id: row.get("session_id")?,
+        user_id: row.get("user_id")?,
+        agent_id: row.get("agent_id")?,
+        title: row.get("title")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
     })
 }
 
@@ -261,6 +293,47 @@ impl SessionMemoryRepository for SqliteSessionMemoryRepository {
             }
             tx.commit()?;
             Ok(())
+        })
+        .await?
+    }
+
+    async fn upsert_session_meta(&self, meta: &SessionMeta) -> Result<()> {
+        let session_id = meta.session_id.clone();
+        let user_id = meta.user_id.clone();
+        let agent_id = meta.agent_id.clone();
+        let title = meta.title.clone();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let guard = conn.lock();
+            // 冲突(非首轮)时仅刷新 updated_at，title/归属保持首次写入值
+            guard.execute(
+                "INSERT INTO session_meta (session_id, user_id, agent_id, title)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(session_id) DO UPDATE SET updated_at = datetime('now','localtime')",
+                rusqlite::params![session_id, user_id, agent_id, title],
+            )?;
+            Ok(())
+        })
+        .await?
+    }
+
+    async fn list_sessions_by_user(&self, user_id: &str) -> Result<Vec<SessionMeta>> {
+        let user_id = user_id.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<SessionMeta>> {
+            let guard = conn.lock();
+            let mut stmt = guard.prepare(
+                "SELECT session_id, user_id, agent_id, title, created_at, updated_at
+                 FROM session_meta
+                 WHERE user_id = ?1
+                 ORDER BY updated_at DESC, session_id DESC",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![user_id])?;
+            let mut list = Vec::new();
+            while let Some(row) = rows.next()? {
+                list.push(row_to_session_meta(row)?);
+            }
+            Ok(list)
         })
         .await?
     }

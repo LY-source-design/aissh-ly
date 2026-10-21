@@ -1,10 +1,12 @@
 //! agent_controller — HTTP handler，直接调 domain 的 AgentRunner
 //!
-//! 4 个接口：
+//! 6 个接口：
 //!   GET  /api/v1/query_ai_agent_config_list   — 已注册 agent 列表
 //!   POST /api/v1/create_session                — 创建会话（UUID）
 //!   POST /api/v1/chat                          — 非流式对话
 //!   POST /api/v1/chat_stream                   — SSE 流式对话
+//!   GET  /api/v1/query_session_history         — 查询指定会话的历史记忆消息
+//!   GET  /api/v1/query_session_list            — 查询某用户的所有会话（含标题）
 //!
 //! SSE event 路由规则（按 AgentEvent.kind）：
 //!   "token"  ← StreamChunk（流式输出的每个 chunk）
@@ -15,7 +17,7 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -25,11 +27,15 @@ use axum::{
     Json, Router,
 };
 use agent_runtime::{AIAgentReActService, ReActRequest};
-use domain::agent::{AgentEvent, AgentEventKind, AgentRegistry, ArmoryFactory};
+use domain::agent::{AgentEvent, AgentEventKind, AgentRegistry, ArmoryFactory, WaiterService};
 use domain::ssh::{SshConnectionService, SshTerminalService};
 use futures::StreamExt;
 
 use crate::http::dto::*;
+use crate::http::ui_tool_socket::UiSocketHub;
+
+/// 历史会话查询默认返回条数
+const DEFAULT_HISTORY_LIMIT: usize = 50;
 
 // ============================================================================
 // AppState — axum 注入的全局共享状态
@@ -46,6 +52,10 @@ pub struct AppState {
     pub ssh_terminal_service: Arc<SshTerminalService>,
     /// ReAct 责任链服务（chat/chat_stream 经此中转，富化/剪裁/后处理留白）
     pub ai_agent_react_service: Arc<AIAgentReActService>,
+    /// 方案选择等待服务（choose 工具挂起/唤醒）
+    pub waiter_service: Arc<WaiterService>,
+    /// 前端交互连接中心（WebSocket，实现 UiChoiceChannel）
+    pub ui_socket_hub: Arc<UiSocketHub>,
 }
 
 // ============================================================================
@@ -59,6 +69,8 @@ pub fn agent_routes() -> Router<AppState> {
         .route("/api/v1/create_session", post(create_session).get(create_session_get))
         .route("/api/v1/chat", post(chat))
         .route("/api/v1/chat_stream", post(chat_stream))
+        .route("/api/v1/query_session_history", get(query_session_history))
+        .route("/api/v1/query_session_list", get(query_session_list))
 }
 
 // ============================================================================
@@ -222,4 +234,95 @@ async fn chat_stream(
     Sse::new(sse_event_stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+// ============================================================================
+// 5. 查询历史会话消息
+//
+//    GET /api/v1/query_session_history?sessionId=xxx&limit=50
+//    按 sessionId 返回该会话的长期记忆消息（时间正序），limit 缺省用默认值。
+// ============================================================================
+
+async fn query_session_history(
+    State(state): State<AppState>,
+    Query(q): Query<SessionHistoryQuery>,
+) -> impl IntoResponse {
+    let session_id = q.session_id.unwrap_or_default();
+    if session_id.trim().is_empty() {
+        return Json(ApiResponse::<Vec<SessionHistoryMessageResponse>>::err(
+            "0002",
+            "sessionId 不能为空",
+        ))
+        .into_response();
+    }
+
+    let limit = match q.limit {
+        Some(n) if n > 0 => n,
+        _ => DEFAULT_HISTORY_LIMIT,
+    };
+
+    match state
+        .ai_agent_react_service
+        .query_session_messages(&session_id, limit)
+        .await
+    {
+        Ok(list) => {
+            let dto: Vec<SessionHistoryMessageResponse> = list
+                .into_iter()
+                .map(|m| SessionHistoryMessageResponse {
+                    role: m.role,
+                    content: m.content,
+                    tool_name: m.tool_name,
+                    tool_args: m.tool_args,
+                    tool_result: m.tool_result,
+                })
+                .collect();
+            Json(ApiResponse::ok(dto)).into_response()
+        }
+        Err(e) => Json(ApiResponse::<Vec<SessionHistoryMessageResponse>>::err(
+            "0001",
+            e.to_string(),
+        ))
+        .into_response(),
+    }
+}
+
+// ============================================================================
+// 6. 查询会话清单
+//
+//    GET /api/v1/query_session_list?userId=xxx
+//    返回该用户名下所有会话（含标题，按最近活跃时间倒序）。
+// ============================================================================
+
+async fn query_session_list(
+    State(state): State<AppState>,
+    Query(q): Query<SessionListQuery>,
+) -> impl IntoResponse {
+    let user_id = q.user_id.unwrap_or_default();
+    if user_id.trim().is_empty() {
+        return Json(ApiResponse::<Vec<SessionMetaResponse>>::err(
+            "0002",
+            "userId 不能为空",
+        ))
+        .into_response();
+    }
+
+    match state.ai_agent_react_service.list_sessions_by_user(&user_id).await {
+        Ok(list) => {
+            let dto: Vec<SessionMetaResponse> = list
+                .into_iter()
+                .map(|m| SessionMetaResponse {
+                    session_id: m.session_id,
+                    user_id: m.user_id,
+                    agent_id: m.agent_id,
+                    title: m.title,
+                    created_at: m.created_at,
+                    updated_at: m.updated_at,
+                })
+                .collect();
+            Json(ApiResponse::ok(dto)).into_response()
+        }
+        Err(e) => Json(ApiResponse::<Vec<SessionMetaResponse>>::err("0001", e.to_string()))
+            .into_response(),
+    }
 }

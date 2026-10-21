@@ -4,7 +4,8 @@
 //! 1. 富化消息（调 ContextService::build_prompt_context）
 //! 2. 剪裁历史记忆（ctx.history_memory 经 trim_history）→ 转化为 history 参数喂 EventAgent
 //!    的 run_stream_with_history（显式 history bypass rig 原生记忆）
-//! 3. 流式片段聚合为 HistoryMessage 追加到本轮消息（current_turn_messages）
+//! 3. 流式片段按语义合并为本轮消息（merge_event_into_turn 累加成整条），
+//!    追加到 current_turn_messages
 //! 4. 路由到 UserFeedbackNode 做后处理
 //! 5. 流结束后：利用本轮消息记录里程碑（detect_and_record_milestone），
 //!    并持久化长期记忆（append_messages）+ 里程碑快照（save_milestones）
@@ -23,7 +24,7 @@ use futures::channel::mpsc;
 use futures::SinkExt;
 use futures::StreamExt;
 
-use crate::context::{hist_to_entry, hist_to_mem, HistoryMessage, ReActContext};
+use crate::context::{hist_to_entry, hist_to_mem, merge_event_into_turn, ReActContext};
 use crate::request::ReActRequest;
 
 pub struct AiCallNode {
@@ -119,12 +120,11 @@ impl MultiThreadStrategyRouter<ReActRequest, ReActContext, AgentEventStream> for
                 &trimmed,
             );
 
-            // ===== 3. 流式片段聚合为本轮消息 =====
+            // ===== 3. 流式片段聚合成整条消息（同一条回复只落 1 行）=====
             while let Some(ev) = stream.next().await {
-                let hm = HistoryMessage::from(&ev);
                 {
                     let mut guard = current_turn.lock();
-                    guard.push(hm);
+                    merge_event_into_turn(&mut guard, &ev);
                 }
                 if tx.send(ev).await.is_err() {
                     return; // 上层已 drop，中止

@@ -17,7 +17,7 @@ use domain::agent::service::context::{
 use parking_lot::Mutex;
 
 /// 历史消息中的工具调用信息（参数 + 结果）
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ToolInfo {
     pub tool_name: Option<String>,
     pub tool_args: Option<String>,
@@ -26,64 +26,193 @@ pub struct ToolInfo {
 
 /// 责任链流转的历史消息整体
 ///
-/// AiCallNode 调 runner.run_stream() 收到的每个流式片段（AgentEvent）
-/// 都会被聚合成此结构，按顺序插入 `ReActContext::current_turn_messages` 数组，
-/// 供后续节点读取、里程碑检测与持久化使用。
-#[derive(Debug, Clone, Default)]
+/// 由 `merge_event_into_turn` 把 AgentEvent 按语义合并进本轮消息数组：
+/// 同一条回复只落 1 行 assistant 文本（StreamChunk 累加）、工具调用/结果各 1 行、
+/// 生命周期事件（StepStart/StepComplete/CompletionCall/Workflow*）不入历史。
+/// 数组供后续节点读取、里程碑检测与持久化使用。
+#[derive(Debug, Clone)]
 pub struct HistoryMessage {
-    /// 角色：assistant / tool 等，按事件类型映射
+    /// 角色：user / assistant / tool
     pub role: String,
-    /// 消息文本（StreamChunk.content / StepComplete.output / Error.error）
+    /// 消息文本（assistant 文本回复 / Error.error）
     pub message: Option<String>,
     /// 工具调用信息：ToolCall 提供 tool_name+tool_args，ToolResult 提供 tool_name+tool_result
     pub tool_info: Option<ToolInfo>,
 }
 
-impl From<&AgentEvent> for HistoryMessage {
-    /// 把单个 AgentEvent 流式片段聚合为 HistoryMessage 整体。
-    /// - StreamChunk → role=assistant, message=content
-    /// - ToolCall    → role=assistant, tool_info={tool_name, tool_args, None}
-    /// - ToolResult  → role=tool, tool_info={tool_name, None, output}
-    /// - StepComplete→ role=assistant, message=output
-    /// - Error       → role=assistant, message=error
-    /// - 其他类型 → 空默认值（不入历史）
-    fn from(ev: &AgentEvent) -> Self {
-        match ev.kind {
-            AgentEventKind::StreamChunk => HistoryMessage {
-                role: "assistant".into(),
-                message: ev.content.clone(),
-                tool_info: None,
-            },
-            AgentEventKind::ToolCall => HistoryMessage {
-                role: "assistant".into(),
-                message: None,
-                tool_info: Some(ToolInfo {
-                    tool_name: ev.tool_name.clone(),
-                    tool_args: ev.tool_args.clone(),
-                    tool_result: None,
-                }),
-            },
-            AgentEventKind::ToolResult => HistoryMessage {
-                role: "tool".into(),
-                message: None,
-                tool_info: Some(ToolInfo {
-                    tool_name: ev.tool_name.clone(),
-                    tool_args: None,
-                    tool_result: ev.output.clone(),
-                }),
-            },
-            AgentEventKind::StepComplete => HistoryMessage {
-                role: "assistant".into(),
-                message: ev.output.clone(),
-                tool_info: None,
-            },
-            AgentEventKind::Error => HistoryMessage {
-                role: "assistant".into(),
-                message: ev.error.clone(),
-                tool_info: None,
-            },
-            _ => HistoryMessage::default(),
+/// 思考片段前缀（由 agent_decorator::convert_stream_item 固定包装生成）
+const REASONING_PREFIXES: [&str; 2] = ["[reasoning]", "[reasoning-delta]"];
+
+/// 把一个 AgentEvent 按语义合并进本轮消息数组（聚合语义）。
+///
+/// - `StreamChunk` → 正文文本追加到末尾 assistant 纯文本行；无则新建
+///                   （一轮回答只落 1 行；带 reasoning 前缀的思考片段直接丢弃）
+/// - `ToolCall`    → 新建 assistant 行（tool_name + tool_args）
+/// - `ToolResult`  → 新建 tool 行（tool_name + tool_result）
+/// - `Error`       → 新建 assistant 行（error 文本）
+/// - 其余（StepStart / StepComplete / CompletionCall / Workflow*）→ 不产生历史行
+///   （StepComplete.output 恒等于本轮 StreamChunk 文本拼接，落库即重复）
+///
+/// ToolResult 的结果文本在 `ev.content` 上（由 agent_decorator 写入），
+/// 兼容 `ev.output` 字段以备未来扩展。
+pub fn merge_event_into_turn(turn: &mut Vec<HistoryMessage>, ev: &AgentEvent) {
+    match ev.kind {
+        AgentEventKind::StreamChunk => {
+            let Some(text) = ev.content.as_deref().filter(|s| !s.is_empty()) else {
+                return;
+            };
+            if REASONING_PREFIXES.iter().any(|p| text.starts_with(p)) {
+                return; // 思考片段不入历史
+            }
+            let extend_last = matches!(
+                turn.last(),
+                Some(last) if last.role == "assistant" && last.tool_info.is_none()
+            );
+            if extend_last {
+                if let Some(last) = turn.last_mut() {
+                    last.message.get_or_insert_with(String::new).push_str(text);
+                }
+            } else {
+                turn.push(HistoryMessage {
+                    role: "assistant".into(),
+                    message: Some(text.to_string()),
+                    tool_info: None,
+                });
+            }
         }
+        AgentEventKind::ToolCall => turn.push(HistoryMessage {
+            role: "assistant".into(),
+            message: None,
+            tool_info: Some(ToolInfo {
+                tool_name: ev.tool_name.clone(),
+                tool_args: ev.tool_args.clone(),
+                tool_result: None,
+            }),
+        }),
+        AgentEventKind::ToolResult => turn.push(HistoryMessage {
+            role: "tool".into(),
+            message: None,
+            tool_info: Some(ToolInfo {
+                tool_name: ev.tool_name.clone(),
+                tool_args: None,
+                tool_result: ev.output.clone().or_else(|| ev.content.clone()),
+            }),
+        }),
+        AgentEventKind::Error => {
+            if let Some(e) = ev.error.as_deref().filter(|s| !s.is_empty()) {
+                turn.push(HistoryMessage {
+                    role: "assistant".into(),
+                    message: Some(e.to_string()),
+                    tool_info: None,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use domain::agent::service::armory::event::types::{AgentEvent, AgentEventKind};
+
+    fn ev(kind: AgentEventKind, content: Option<&str>) -> AgentEvent {
+        let mut e = AgentEvent::new(kind, "test", "u", "s", 0);
+        e.content = content.map(String::from);
+        e
+    }
+
+    /// 一轮正常对话：StepStart→3×StreamChunk→ToolCall→ToolResult→CompletionCall→StepComplete
+    /// 期望：1 条 assistant 正文（3 段合一）+ 1 条 assistant(toolcall) + 1 条 tool(result 非空)
+    #[test]
+    fn merge_normal_turn() {
+        let mut turn = Vec::new();
+        for e in [
+            ev(AgentEventKind::StepStart, None),
+            ev(AgentEventKind::StreamChunk, Some("Hello")),
+            ev(AgentEventKind::StreamChunk, Some(", ")),
+            ev(AgentEventKind::StreamChunk, Some("world!")),
+            ev(AgentEventKind::CompletionCall, None),
+            ev(AgentEventKind::StepComplete, Some("full output")),
+        ] {
+            merge_event_into_turn(&mut turn, &e);
+        }
+
+        assert_eq!(turn.len(), 1, "StepStart/CompletionCall/StepComplete 不入历史");
+        assert_eq!(turn[0].role, "assistant");
+        assert_eq!(turn[0].message.as_deref(), Some("Hello, world!"));
+        assert!(turn[0].tool_info.is_none());
+    }
+
+    /// 带工具调用的完整轮
+    #[test]
+    fn merge_with_tool_call() {
+        let mut turn = Vec::new();
+        for e in [
+            ev(AgentEventKind::StreamChunk, Some("我来查一下")),
+            {
+                let mut e = ev(AgentEventKind::ToolCall, None);
+                e.tool_name = Some("executeCommand".into());
+                e.tool_args = Some(r#"{"cmd":"ls"}"#.into());
+                e
+            },
+            {
+                let mut e = ev(AgentEventKind::ToolResult, None);
+                e.tool_name = Some("executeCommand".into());
+                e.content = Some("file1\nfile2".into());
+                e
+            },
+            ev(AgentEventKind::StreamChunk, Some("结果如上")),
+        ] {
+            merge_event_into_turn(&mut turn, &e);
+        }
+
+        // 4 条：assistant 正文 + assistant(toolcall) + tool(result) + assistant(后续正文)
+        assert_eq!(turn.len(), 4, "StreamChunk 后于 tool 应新建 assistant 行");
+        assert_eq!(turn[0].role, "assistant");
+        assert_eq!(turn[0].message.as_deref(), Some("我来查一下"));
+        assert_eq!(turn[1].role, "assistant");
+        let tc = turn[1].tool_info.as_ref().unwrap();
+        assert_eq!(tc.tool_name.as_deref(), Some("executeCommand"));
+        assert_eq!(tc.tool_args.as_deref(), Some(r#"{"cmd":"ls"}"#));
+        assert!(tc.tool_result.is_none());
+        assert_eq!(turn[2].role, "tool");
+        let tr = turn[2].tool_info.as_ref().unwrap();
+        assert_eq!(tr.tool_name.as_deref(), Some("executeCommand"));
+        // ToolResult 字段错配修复：content 上的文本应能进入 tool_result
+        assert_eq!(tr.tool_result.as_deref(), Some("file1\nfile2"));
+        assert_eq!(turn[2].message, None);
+        assert_eq!(turn[3].role, "assistant");
+        assert_eq!(turn[3].message.as_deref(), Some("结果如上"));
+    }
+
+    /// reasoning 片段不入历史
+    #[test]
+    fn merge_drops_reasoning() {
+        let mut turn = Vec::new();
+        for e in [
+            ev(AgentEventKind::StreamChunk, Some("[reasoning]思考中")),
+            ev(AgentEventKind::StreamChunk, Some("[reasoning-delta]继续")),
+            ev(AgentEventKind::StreamChunk, Some("答案")),
+        ] {
+            merge_event_into_turn(&mut turn, &e);
+        }
+        assert_eq!(turn.len(), 1);
+        assert_eq!(turn[0].message.as_deref(), Some("答案"));
+    }
+
+    /// 无 StreamChunk 的轮不产生任何行
+    #[test]
+    fn merge_empty_turn() {
+        let mut turn = Vec::new();
+        for e in [
+            ev(AgentEventKind::StepStart, None),
+            ev(AgentEventKind::CompletionCall, None),
+            ev(AgentEventKind::StepComplete, Some("")),
+        ] {
+            merge_event_into_turn(&mut turn, &e);
+        }
+        assert!(turn.is_empty(), "无正文无工具的轮不应产生历史行");
     }
 }
 

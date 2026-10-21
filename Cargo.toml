@@ -12,7 +12,7 @@ resolver = "2"
 
 [workspace.dependencies]
 # web 框架
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
 
 # 序列化

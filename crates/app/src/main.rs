@@ -6,10 +6,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_runtime::AIAgentReActService;
-use domain::agent::service::armory::matter::mcp::server::build_ssh_execute_tool_v2;
+use domain::agent::service::armory::matter::mcp::server::{
+    build_choose_tool, build_ssh_execute_tool_v2,
+};
 use domain::agent::service::armory::matter::skills::SkillLoaderConfig;
 use domain::agent::service::armory::{ArmoryFactory, ArmoryService};
-use domain::agent::AgentConfigRepository;
+use domain::agent::{AgentConfigRepository, UiChoiceChannel, WaiterService};
 use domain::agent::SessionMemoryRepository;
 use domain::ssh::{
     SshConnectionRepository, SshConnectionService, SshExecPort, SshSessionPort, SshTerminalService,
@@ -19,7 +21,7 @@ use infrastructure::adapter::port::ssh::{RusshExecPort, RusshSessionPort, RusshT
 use infrastructure::adapter::repository::ssh::{default_db_path, SqliteSshConnectionRepository};
 use infrastructure::adapter::repository::session_memory::SqliteSessionMemoryRepository;
 use infrastructure::adapter::repository::config_yml::YamlAgentConfigRepository;
-use tigger::{AppState, router};
+use tigger::{AppState, UiSocketHub, router};
 use tracing::{error, info};
 
 /// 启动时从 yml 加载 agent 配置
@@ -122,6 +124,17 @@ async fn main() {
         "sshExecute",
         build_ssh_execute_tool_v2(ssh_terminal_service.clone()),
     );
+
+    // 方案选择交互:等待服务(choose 工具挂起/唤醒) + 前端连接中心(WebSocket 承载 UiChoiceChannel)
+    let waiter_service = Arc::new(WaiterService::new());
+    let ui_socket_hub = Arc::new(UiSocketHub::new());
+    let ui_choice_channel: Arc<dyn UiChoiceChannel> = ui_socket_hub.clone();
+    // choose 对应 ssh-agent.yml 中 tool-mcp-list.local.name
+    factory.local_tool_registry().register(
+        "choose",
+        build_choose_tool(waiter_service.clone(), ui_choice_channel),
+    );
+
     info!(
         "🔧 local 工具注册完成: LocalToolRegistry 共 {} 个",
         factory.local_tool_registry().len()
@@ -176,6 +189,8 @@ async fn main() {
         ssh_connection_service,
         ssh_terminal_service,
         ai_agent_react_service,
+        waiter_service,
+        ui_socket_hub,
     };
 
     let app = router(state);
