@@ -28,7 +28,7 @@ use axum::{
 };
 use agent_runtime::{AIAgentReActService, ReActRequest};
 use domain::agent::{AgentEvent, AgentEventKind, AgentRegistry, ArmoryFactory, WaiterService};
-use domain::ssh::{SshConnectionService, SshTerminalService};
+use domain::ssh::{SshConnectionService, SshFileService, SshTerminalService};
 use futures::StreamExt;
 
 use crate::http::dto::*;
@@ -50,6 +50,8 @@ pub struct AppState {
     pub _factory: Arc<ArmoryFactory>,
     pub ssh_connection_service: Arc<SshConnectionService>,
     pub ssh_terminal_service: Arc<SshTerminalService>,
+    /// SSH 文件管理（SFTP 资源管理器）
+    pub ssh_file_service: Arc<SshFileService>,
     /// ReAct 责任链服务（chat/chat_stream 经此中转，富化/剪裁/后处理留白）
     pub ai_agent_react_service: Arc<AIAgentReActService>,
     /// 方案选择等待服务（choose 工具挂起/唤醒）

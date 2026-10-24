@@ -202,3 +202,20 @@ impl TerminalSession {
         self.last_active_at = now_millis();
     }
 }
+
+/// 远程文件条目实体（SFTP 文件管理，对齐 FinalShell 资源管理器条目）
+#[derive(Debug, Clone)]
+pub struct FileEntry {
+    /// 文件名（不含路径）
+    pub name: String,
+    /// 规范化绝对路径
+    pub path: String,
+    /// 是否目录
+    pub is_dir: bool,
+    /// 文件大小（字节；目录为 0）
+    pub size: u64,
+    /// 修改时间（Unix 秒；远程未提供时为 None）
+    pub modified_at: Option<i64>,
+    /// 权限位（原始 mode；远程未提供时为 None）
+    pub permissions: Option<u32>,
+}

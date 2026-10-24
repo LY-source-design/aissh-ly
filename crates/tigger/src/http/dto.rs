@@ -275,6 +275,102 @@ pub struct TerminalResizeRequest {
 }
 
 // ============================================================================
+// SSH 文件管理 DTO（SFTP 资源管理器，对齐 FinalShell 文件列表）
+// ============================================================================
+
+/// 列目录请求（path 为空时使用 cwd 缓存）
+#[derive(Debug, Deserialize)]
+pub struct FileListRequest {
+    #[serde(rename = "connectionId")]
+    pub connection_id: String,
+    pub path: Option<String>,
+}
+
+/// 切换目录请求
+#[derive(Debug, Deserialize)]
+pub struct FileChangeDirRequest {
+    #[serde(rename = "connectionId")]
+    pub connection_id: String,
+    pub path: Option<String>,
+}
+
+/// 上传文件/目录请求（remote_path 为空时落到 cwd + 本地名称）
+#[derive(Debug, Deserialize)]
+pub struct FileUploadRequest {
+    #[serde(rename = "connectionId")]
+    pub connection_id: String,
+    #[serde(rename = "localPath")]
+    pub local_path: String,
+    #[serde(rename = "remotePath")]
+    pub remote_path: Option<String>,
+}
+
+/// 下载文件请求
+#[derive(Debug, Deserialize)]
+pub struct FileDownloadRequest {
+    #[serde(rename = "connectionId")]
+    pub connection_id: String,
+    #[serde(rename = "remotePath")]
+    pub remote_path: String,
+    #[serde(rename = "localPath")]
+    pub local_path: String,
+}
+
+/// 删除请求
+#[derive(Debug, Deserialize)]
+pub struct FileDeleteRequest {
+    #[serde(rename = "connectionId")]
+    pub connection_id: String,
+    pub path: String,
+    pub recursive: Option<bool>,
+}
+
+/// 重命名请求
+#[derive(Debug, Deserialize)]
+pub struct FileRenameRequest {
+    #[serde(rename = "connectionId")]
+    pub connection_id: String,
+    #[serde(rename = "oldPath")]
+    pub old_path: String,
+    #[serde(rename = "newPath")]
+    pub new_path: String,
+}
+
+/// 新建目录请求
+#[derive(Debug, Deserialize)]
+pub struct FileMkdirRequest {
+    #[serde(rename = "connectionId")]
+    pub connection_id: String,
+    pub path: String,
+}
+
+/// 文件条目响应
+#[derive(Debug, Serialize)]
+pub struct FileEntryResponse {
+    pub name: String,
+    pub path: String,
+    #[serde(rename = "isDir")]
+    pub is_dir: bool,
+    pub size: u64,
+    #[serde(rename = "modifiedAt")]
+    pub modified_at: Option<i64>,
+    pub permissions: Option<u32>,
+}
+
+/// 列目录响应
+#[derive(Debug, Serialize)]
+pub struct FileListResponse {
+    pub path: String,
+    pub entries: Vec<FileEntryResponse>,
+}
+
+/// 切换目录响应
+#[derive(Debug, Serialize)]
+pub struct FileChangeDirResponse {
+    pub path: String,
+}
+
+// ============================================================================
 // 无数据成功响应（对齐 Java Response<Void>）
 // ============================================================================
 

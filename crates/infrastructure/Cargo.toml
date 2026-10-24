@@ -13,6 +13,9 @@ tracing = { workspace = true }
 russh = { workspace = true }
 ssh-key = { workspace = true }
 
+# SFTP 文件传输(与 russh 0.63 匹配)
+russh-sftp = "3.0.1"
+
 # 本地数据库(SQLite)
 rusqlite = { workspace = true }
 

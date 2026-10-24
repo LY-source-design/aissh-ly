@@ -1,8 +1,9 @@
 //! ssh_controller — SSH 连接管理 + 终端操作 HTTP 控制器
 //!
-//! 对齐 Java SshConnectionController + SshTerminalController，共 14 个端点：
+//! 对齐 Java SshConnectionController + SshTerminalController，共 22 个端点：
 //!   /api/v1/ssh — create/update/delete/get/list/connect/disconnect
 //!   /api/v1/ssh/terminal — open/exec/exec_channel/write/read/resize/close
+//!   /api/v1/ssh/file — list/change_dir/upload/upload_dir/download/delete/rename/mkdir
 //!
 //! 错误码对齐 Java ResponseCode：
 //!   SUCCESS="0000" / UN_ERROR="0001" / ILLEGAL_PARAMETER="0002"
@@ -16,9 +17,9 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use domain::ssh::{AuthType, ConnectionStatus, SshConnection, SshConnectionConfig};
+use domain::ssh::{AuthType, ConnectionStatus, FileEntry, SshConnection, SshConnectionConfig};
 
 use crate::http::agent_controller::AppState;
 use crate::http::dto::*;
@@ -69,6 +70,15 @@ pub fn ssh_routes() -> Router<AppState> {
         .route("/api/v1/ssh/terminal/read", get(read_terminal))
         .route("/api/v1/ssh/terminal/resize", post(resize_terminal))
         .route("/api/v1/ssh/terminal/close", post(close_terminal))
+        // SSH 文件管理（SFTP 资源管理器）
+        .route("/api/v1/ssh/file/list", post(list_files))
+        .route("/api/v1/ssh/file/change_dir", post(change_dir))
+        .route("/api/v1/ssh/file/upload", post(upload_file))
+        .route("/api/v1/ssh/file/upload_dir", post(upload_dir))
+        .route("/api/v1/ssh/file/download", post(download_file))
+        .route("/api/v1/ssh/file/delete", post(delete_file))
+        .route("/api/v1/ssh/file/rename", post(rename_file))
+        .route("/api/v1/ssh/file/mkdir", post(mkdir))
 }
 
 // ============================================================================
@@ -511,4 +521,166 @@ async fn close_terminal(
 ) -> impl IntoResponse {
     state.ssh_terminal_service.close_terminal(&q.session_id).await;
     Json(ApiResponse::<()>::ok_void("success")).into_response()
+}
+
+// ============================================================================
+// SSH 文件管理（SFTP 资源管理器）
+// ============================================================================
+
+/// domain 文件条目 → 响应 DTO
+fn to_file_entry_response(entry: FileEntry) -> FileEntryResponse {
+    FileEntryResponse {
+        name: entry.name,
+        path: entry.path,
+        is_dir: entry.is_dir,
+        size: entry.size,
+        modified_at: entry.modified_at,
+        permissions: entry.permissions,
+    }
+}
+
+/// 文件操作错误 → 统一响应（参数类错误透传原文并使用 0002，其余包装为 0001）
+fn file_error<T: Serialize>(err: impl std::fmt::Display, action: &str) -> axum::response::Response {
+    let message = err.to_string();
+    if is_param_error(&message) {
+        Json(ApiResponse::<T>::err("0002", message)).into_response()
+    } else {
+        Json(ApiResponse::<T>::err(
+            "0001",
+            format!("{action}: {message}"),
+        ))
+        .into_response()
+    }
+}
+
+/// 14. 列目录（path 为空时使用该连接缓存的 cwd）
+async fn list_files(
+    State(state): State<AppState>,
+    Json(req): Json<FileListRequest>,
+) -> impl IntoResponse {
+    match state
+        .ssh_file_service
+        .list_dir(&req.connection_id, req.path.as_deref())
+        .await
+    {
+        Ok((path, entries)) => Json(ApiResponse::ok(FileListResponse {
+            path,
+            entries: entries.into_iter().map(to_file_entry_response).collect(),
+        }))
+        .into_response(),
+        Err(e) => file_error::<FileListResponse>(e, "列目录失败"),
+    }
+}
+
+/// 15. 切换目录（校验存在性并更新 cwd 缓存）
+async fn change_dir(
+    State(state): State<AppState>,
+    Json(req): Json<FileChangeDirRequest>,
+) -> impl IntoResponse {
+    match state
+        .ssh_file_service
+        .change_directory(&req.connection_id, req.path.as_deref())
+        .await
+    {
+        Ok(path) => Json(ApiResponse::ok(FileChangeDirResponse { path })).into_response(),
+        Err(e) => file_error::<FileChangeDirResponse>(e, "切换目录失败"),
+    }
+}
+
+/// 16. 上传文件
+async fn upload_file(
+    State(state): State<AppState>,
+    Json(req): Json<FileUploadRequest>,
+) -> impl IntoResponse {
+    match state
+        .ssh_file_service
+        .upload_file(
+            &req.connection_id,
+            &req.local_path,
+            req.remote_path.as_deref(),
+        )
+        .await
+    {
+        Ok(()) => Json(ApiResponse::<()>::ok_void("success")).into_response(),
+        Err(e) => file_error::<()>(e, "上传文件失败"),
+    }
+}
+
+/// 17. 上传目录（递归）
+async fn upload_dir(
+    State(state): State<AppState>,
+    Json(req): Json<FileUploadRequest>,
+) -> impl IntoResponse {
+    match state
+        .ssh_file_service
+        .upload_dir(
+            &req.connection_id,
+            &req.local_path,
+            req.remote_path.as_deref(),
+        )
+        .await
+    {
+        Ok(()) => Json(ApiResponse::<()>::ok_void("success")).into_response(),
+        Err(e) => file_error::<()>(e, "上传目录失败"),
+    }
+}
+
+/// 18. 下载文件
+async fn download_file(
+    State(state): State<AppState>,
+    Json(req): Json<FileDownloadRequest>,
+) -> impl IntoResponse {
+    match state
+        .ssh_file_service
+        .download_file(&req.connection_id, &req.remote_path, &req.local_path)
+        .await
+    {
+        Ok(()) => Json(ApiResponse::<()>::ok_void("success")).into_response(),
+        Err(e) => file_error::<()>(e, "下载文件失败"),
+    }
+}
+
+/// 19. 删除文件或目录（recursive 默认 false）
+async fn delete_file(
+    State(state): State<AppState>,
+    Json(req): Json<FileDeleteRequest>,
+) -> impl IntoResponse {
+    match state
+        .ssh_file_service
+        .remove(&req.connection_id, &req.path, req.recursive.unwrap_or(false))
+        .await
+    {
+        Ok(()) => Json(ApiResponse::<()>::ok_void("success")).into_response(),
+        Err(e) => file_error::<()>(e, "删除失败"),
+    }
+}
+
+/// 20. 重命名/移动
+async fn rename_file(
+    State(state): State<AppState>,
+    Json(req): Json<FileRenameRequest>,
+) -> impl IntoResponse {
+    match state
+        .ssh_file_service
+        .rename(&req.connection_id, &req.old_path, &req.new_path)
+        .await
+    {
+        Ok(()) => Json(ApiResponse::<()>::ok_void("success")).into_response(),
+        Err(e) => file_error::<()>(e, "重命名失败"),
+    }
+}
+
+/// 21. 新建目录
+async fn mkdir(
+    State(state): State<AppState>,
+    Json(req): Json<FileMkdirRequest>,
+) -> impl IntoResponse {
+    match state
+        .ssh_file_service
+        .create_dir(&req.connection_id, &req.path)
+        .await
+    {
+        Ok(()) => Json(ApiResponse::<()>::ok_void("success")).into_response(),
+        Err(e) => file_error::<()>(e, "新建目录失败"),
+    }
 }

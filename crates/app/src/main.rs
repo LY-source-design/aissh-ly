@@ -14,10 +14,13 @@ use domain::agent::service::armory::{ArmoryFactory, ArmoryService};
 use domain::agent::{AgentConfigRepository, UiChoiceChannel, WaiterService};
 use domain::agent::SessionMemoryRepository;
 use domain::ssh::{
-    SshConnectionRepository, SshConnectionService, SshExecPort, SshSessionPort, SshTerminalService,
-    TerminalSessionPort,
+    SshConnectionRepository, SshConnectionService, SshExecPort, SshFilePort, SshFileService,
+    SshSessionPort, SshTerminalService, TerminalSessionPort,
 };
-use infrastructure::adapter::port::ssh::{RusshExecPort, RusshSessionPort, RusshTerminalPort};
+use infrastructure::adapter::port::ssh::{
+    RusshExecPort, RusshFilePort, RusshSessionPort, RusshTerminalPort,
+};
+use infrastructure::gateway::SftpGateway;
 use infrastructure::adapter::repository::ssh::{default_db_path, SqliteSshConnectionRepository};
 use infrastructure::adapter::repository::session_memory::SqliteSessionMemoryRepository;
 use infrastructure::adapter::repository::config_yml::YamlAgentConfigRepository;
@@ -88,19 +91,24 @@ async fn main() {
     let terminal_port = Arc::new(RusshTerminalPort::new(session_port.clone()));
     // exec 端口与终端端口共享同一批已连接会话（复用连接，channel 互相独立）
     let exec_port = Arc::new(RusshExecPort::new(session_port.clone()));
+    // SFTP 网关复用同一批已连接会话（每次操作新开 sftp subsystem channel）
+    let sftp_gateway = Arc::new(SftpGateway::new(session_port.clone()));
+    let file_port = Arc::new(RusshFilePort::new(sftp_gateway));
     let session_port_dyn: Arc<dyn SshSessionPort> = session_port;
     let terminal_port_dyn: Arc<dyn TerminalSessionPort> = terminal_port;
     let exec_port_dyn: Arc<dyn SshExecPort> = exec_port;
+    let file_port_dyn: Arc<dyn SshFilePort> = file_port;
 
     let ssh_connection_service = Arc::new(SshConnectionService::new(
         ssh_repo,
         session_port_dyn.clone(),
     ));
     let ssh_terminal_service = Arc::new(SshTerminalService::new(
-        session_port_dyn,
+        session_port_dyn.clone(),
         terminal_port_dyn,
         exec_port_dyn,
     ));
+    let ssh_file_service = Arc::new(SshFileService::new(session_port_dyn, file_port_dyn));
     info!("🔧 SSH 服务装配完成");
 
     // === Step 2.5b: 长期记忆 + 里程碑快照仓储(复用同一 aissh.db,不同表) ===
@@ -188,6 +196,7 @@ async fn main() {
         _factory: factory.clone(), // 持有 ArmoryFactory 生命周期 = App 生命周期
         ssh_connection_service,
         ssh_terminal_service,
+        ssh_file_service,
         ai_agent_react_service,
         waiter_service,
         ui_socket_hub,
