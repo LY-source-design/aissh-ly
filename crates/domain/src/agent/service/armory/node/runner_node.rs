@@ -67,8 +67,10 @@ impl MultiThreadStrategyRouter<ArmoryCommandEntity, ArmoryDynamicContext, AiAgen
             .unwrap_or_else(|| panic!("Runner agent 未找到: {}，agent_group 有 {:?}", begin_agent_name, ctx.agent_group.keys().collect::<Vec<_>>()));
 
         // 3. 构建 AiAgentRegisterVO
-        // Single: 已经是 EventAgent 装饰后的 dyn AgentRunner（自动发 Sink 事件）
+        // Single: 已经是 EventAgent 装饰后的 dyn AgentRunner（产出 AgentEvent 流）
         // Workflow: 已经是 workflow runner 包装好的 dyn AgentRunner
+        // event_sink/event_sequence: module 级统一 sink + 序列号,透传给 runtime 层
+        // SinkService,由其在 run_stream 消费侧做事件下沉(domain 层不再持有 sink)
         let runner: Arc<dyn AgentRunner + Send + Sync> = match begin_entry {
             AgentEntry::Single(agent) => agent.clone(),
             AgentEntry::Workflow(runner) => runner.clone(),
@@ -80,6 +82,8 @@ impl MultiThreadStrategyRouter<ArmoryCommandEntity, ArmoryDynamicContext, AiAgen
             agent_id: agent_info.agent_id.clone(),
             agent_desc: agent_info.agent_desc.clone(),
             runner,
+            event_sink: ctx.event_sink.clone(),
+            event_sequence: ctx.event_sequence.clone(),
         };
 
         // 4. 注册到 AgentRegistry（对应 Java registerBean）

@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use domain::agent::service::armory::event::{AgentEvent, AgentEventKind, AgentEventSink, EventSequence, NoopSink};
+use domain::agent::service::armory::event::{AgentEvent, AgentEventKind};
 use domain::agent::service::armory::runner::AgentEventStream;
 use domain::agent::service::context::{ContextService, MileStoneTracker, SessionMemoryRepository};
 use domain::agent::{AgentRegistry, MemoryMessage, SessionMeta};
@@ -123,12 +123,12 @@ impl AIAgentReActService {
             None => return Self::error_stream(req.agent_id, req.user_id, req.session_id),
         };
 
-        // 构造责任链上下文（NoopSink 占位，后处理节点真正消费的是 inner_stream；
-        //  domain 侧的 sink 行为由 runner 内部自己处理）
+        // 构造责任链上下文（sink/seq 由装配期经 VO 透传：yml module.sinks 构建，
+        //  在 AiCallNode 经 SinkService 对流经事件统一下沉）
         let ctx = ReActContext::new(
             vo.runner,
-            Arc::new(NoopSink) as Arc<dyn AgentEventSink>,
-            Arc::new(EventSequence::default()),
+            vo.event_sink.clone(),
+            vo.event_sequence.clone(),
             self.context_service.clone(),
             self.milestone_tracker.clone(),
             self.memory_repo.clone(),

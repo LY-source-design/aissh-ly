@@ -34,3 +34,19 @@ pub struct ChooseResponse {
 /// 连接;由 EventAgent 在发起 rig 调用前注入。
 #[derive(Debug, Clone)]
 pub struct ToolSessionId(pub String);
+
+/// rig `ToolContext` 中携带的用户标识(键类型)
+///
+/// 子代理调度工具经 ToolContext 读取当前 user_id,与 session_id 一起
+/// 调用子 agent runner,保证子 agent 事件带上正确的 user_id 归属;
+/// 由 EventAgent 在发起 rig 调用前注入。
+#[derive(Debug, Clone)]
+pub struct ToolUserId(pub String);
+
+/// rig `ToolContext` 中携带的 SSH 终端会话标识(键类型)
+///
+/// 子代理调度工具经 ToolContext 读取 terminalSessionId,透传给子 agent runner,
+/// 子 agent(EventAgent)将其注入消息前缀,使 executeCommand 能拿到真实会话 ID。
+/// 无 SSH 终端会话的请求(如纯对话)不注入,取不到时为 None。
+#[derive(Debug, Clone)]
+pub struct ToolTerminalSessionId(pub String);

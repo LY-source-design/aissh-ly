@@ -1,8 +1,11 @@
 //! test_workflows_sink — 三种 Workflow + Sink 事件验证
 //!
 //! 每个 workflow 装配时 factory.with_event_sink(recording) 注入全局 RecordingSink,
-//! factory.create_context 会把它与 yml module.sinks 组合成 CompositeSink → 所有 EventAgent
-//! + WorkflowRunner 的事件都进同一个 RecordingSink。
+//! factory.create_context 会把它与 yml module.sinks 组合成 CompositeSink → 经
+//! AiAgentRegisterVO(event_sink/event_sequence) 透传给 runner。
+//! run() helper 消费 runner.run_stream() 产出的 AgentEvent 流,在测试内复现
+//! runtime 层 SinkService 的"流经即下沉":手动分配 sequence + 逐事件推
+//! RecordingSink(事件本体不变)。
 //! 跑完后 drain() RecordingSink 验证事件数量、种类、agent_name 覆盖、sequence 递增、
 //! 以及工作流边界事件(WorkflowStart / WorkflowComplete)。
 //!
@@ -14,9 +17,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use domain::agent::model::valobj::agent_config::AgentConfigWrapper;
-use domain::agent::service::armory::event::{AgentEventKind, RecordingSink};
+use domain::agent::service::armory::event::{AgentEventKind, AgentEventSink, EventSequence, RecordingSink};
 use domain::agent::service::armory::factory::ArmoryFactory;
 use domain::agent::service::armory::service::ArmoryService;
+use futures::StreamExt;
 use tracing_subscriber::EnvFilter;
 
 fn init_tracing() {
@@ -50,15 +54,34 @@ async fn assemble_with_sink(config: domain::agent::model::valobj::agent_config::
     (factory, recording)
 }
 
-async fn run(factory: &Arc<ArmoryFactory>, agent_id: &str, msg: &str) -> String {
+/// 消费 run_stream + 手动下沉（测试在 domain crate，不能依赖 agent_runtime，
+/// 故在测试内复现 runtime 层 SinkService 的"流经即下沉"行为：
+/// 序列号分配 + 逐事件推 RecordingSink，事件本体不变）
+async fn run(
+    factory: &Arc<ArmoryFactory>,
+    recording: &RecordingSink,
+    seq: &Arc<EventSequence>,
+    agent_id: &str,
+    msg: &str,
+) -> String {
     let vo = factory
         .agent_registry()
         .get(agent_id)
         .unwrap_or_else(|| panic!("Agent 未注册: {}", agent_id));
-    vo.runner
-        .run("test-user", "test-session", msg.to_string())
-        .await
-        .unwrap_or_else(|e| panic!("run 失败: {}", e))
+    let mut stream = vo
+        .runner
+        .run_stream("test-user", "test-session", None, msg.to_string());
+    let mut output = String::new();
+    while let Some(mut ev) = stream.next().await {
+        ev.sequence = seq.next(); // 手动分配序列号（替代原 EventAgent 内分配）
+        recording.on_event(ev.clone()).await; // 手动下沉（替代原 runner 内置 sink）
+        if let AgentEventKind::StepComplete = ev.kind {
+            if let Some(o) = ev.output {
+                output = o;
+            }
+        }
+    }
+    output
 }
 
 fn assert_event_invariants(events: &[domain::agent::service::armory::event::AgentEvent], agent_names: &[&str]) {
@@ -122,7 +145,8 @@ async fn test_sequential_sink() {
 
     let (factory, recording) = assemble_with_sink(config).await;
 
-    let output = run(&factory, &agent_id, "写一篇关于 Rust Tokio 的博客").await;
+    let seq = Arc::new(EventSequence::default());
+    let output = run(&factory, &recording, &seq, &agent_id, "写一篇关于 Rust Tokio 的博客").await;
     tracing::info!("output ({} 字): {}", output.len(), &output[..output.len().min(100)]);
 
     let events = recording.drain();
@@ -154,8 +178,11 @@ async fn test_loop_sink() {
 
     let (factory, recording) = assemble_with_sink(config).await;
 
+    let seq = Arc::new(EventSequence::default());
     let output = run(
         &factory,
+        &recording,
+        &seq,
         &agent_id,
         "写一个 Rust 函数,计算斐波那契数列的第 n 项",
     ).await;
@@ -186,7 +213,8 @@ async fn test_parallel_sink() {
 
     let (factory, recording) = assemble_with_sink(config).await;
 
-    let output = run(&factory, &agent_id, "写一篇关于 Rust 所有权的博客").await;
+    let seq = Arc::new(EventSequence::default());
+    let output = run(&factory, &recording, &seq, &agent_id, "写一篇关于 Rust 所有权的博客").await;
     tracing::info!("output ({} 字)", output.len());
 
     let events = recording.drain();

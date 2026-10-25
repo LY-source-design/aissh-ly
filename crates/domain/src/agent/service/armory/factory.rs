@@ -13,6 +13,7 @@ use super::event::{AgentEventSink, CompositeSink, EventSequence, NoopSink, build
 use super::runner::AgentEntry;
 use super::matter::mcp::{McpClientFactory, McpClientRegistry, LocalToolRegistry};
 use super::matter::skills::SkillLoaderConfig;
+use super::matter::sub_agent::SubAgentDispatchService;
 use crate::agent::service::armory::runner::AgentRegistry;
 use crate::agent::model::entity::armory_command::ArmoryCommandEntity;
 use crate::agent::model::valobj::agent_config::{AgentWorkflow, Module};
@@ -50,12 +51,23 @@ pub struct ArmoryDynamicContext {
     pub event_sequence: Arc<EventSequence>,
     /// MCP 工具装配结果 — 由 ArmoryService 在责任链启动前 async 构建好注入
     /// ChatModelNode 和 AgentNode 在同步责任链里直接读取使用
+    /// module 级默认:agents[].tool-mcp-list 为空的 agent 共享这份
     pub mcp_tools: Vec<McpToolBundle>,
+    /// agent 级 MCP 覆盖（agent 名 → bundles）— 由 ArmoryService.init_agent_mcp_tools() 注入
+    /// AgentNode 按 agent 名查表,查不到时回退到 module 级 mcp_tools
+    pub agent_mcp_tools: HashMap<String, Vec<McpToolBundle>>,
     /// 本地 MCP 工具(DynamicTool) — local 类型不走 rmcp,与 Skills 同走 dynamic_tools 通道
     /// 由 ArmoryService.init_local_tools() 从 LocalToolRegistry 收集后注入
+    /// module 级默认:agents[].tool-mcp-list 为空的 agent 共享这份
     pub local_tools: Vec<DynamicTool>,
+    /// agent 级 local 工具覆盖（agent 名 → DynamicTool 列表）— 由 ArmoryService.init_agent_local_tools() 注入
+    /// AgentNode 按 agent 名查表,查不到时回退到 module 级 local_tools
+    pub agent_local_tools: HashMap<String, Vec<DynamicTool>>,
     /// Skills 加载路径配置（resource 类型根目录）— factory 注入,AgentNode 读取
     pub skill_loader_config: SkillLoaderConfig,
+    /// 子代理调度服务 — 由 ArmoryService 在 create_context 后注入(与 mcp_tools/local_tools 一致)
+    /// AgentNode Phase 1 注册 catalog,Phase 2 为父 agent 挂载调度工具时读取
+    pub sub_agent_dispatch_service: Option<Arc<SubAgentDispatchService>>,
 }
 
 impl ArmoryDynamicContext {
@@ -69,8 +81,11 @@ impl ArmoryDynamicContext {
             event_sink: Arc::new(NoopSink),
             event_sequence: Arc::new(EventSequence::default()),
             mcp_tools: Vec::new(),
+            agent_mcp_tools: HashMap::new(),
             local_tools: Vec::new(),
+            agent_local_tools: HashMap::new(),
             skill_loader_config: SkillLoaderConfig::default(),
+            sub_agent_dispatch_service: None,
         }
     }
 
@@ -87,15 +102,36 @@ impl ArmoryDynamicContext {
         self
     }
 
+    /// 注入 agent 级 MCP 工具 bundle 覆盖（agent 名 → bundles）
+    pub fn with_agent_mcp_tools(mut self, agent_mcp_tools: HashMap<String, Vec<McpToolBundle>>) -> Self {
+        self.agent_mcp_tools = agent_mcp_tools;
+        self
+    }
+
     /// 注入本地 MCP 工具(local 类型 DynamicTool,不走 rmcp)
     pub fn with_local_tools(mut self, local_tools: Vec<DynamicTool>) -> Self {
         self.local_tools = local_tools;
         self
     }
 
+    /// 注入 agent 级 local 工具覆盖（agent 名 → DynamicTool 列表）
+    pub fn with_agent_local_tools(mut self, agent_local_tools: HashMap<String, Vec<DynamicTool>>) -> Self {
+        self.agent_local_tools = agent_local_tools;
+        self
+    }
+
     /// 注入 Skills 加载路径配置（resource 类型根目录）
     pub fn with_skill_loader_config(mut self, config: SkillLoaderConfig) -> Self {
         self.skill_loader_config = config;
+        self
+    }
+
+    /// 注入子代理调度服务(由 ArmoryService 在 create_context 后调用)
+    pub fn with_sub_agent_dispatch_service(
+        mut self,
+        service: Arc<SubAgentDispatchService>,
+    ) -> Self {
+        self.sub_agent_dispatch_service = Some(service);
         self
     }
 
@@ -142,6 +178,7 @@ impl Default for ArmoryDynamicContext {
 /// - McpClientFactory：MCP 客户端工厂（支持 sse/stdio/local 三种传输）
 /// - McpClientRegistry：持有所有 MCP RunningService 防 drop
 /// - skill_loader_config：Skills 加载路径配置（resource 类型根目录，app 层注入）
+/// - sub_agent_dispatch_service：子代理调度服务（app 级单例，跨 yml 共享 catalog）
 pub struct ArmoryFactory {
     node_registry: Arc<NodeRegistry<ArmoryCommandEntity, ArmoryDynamicContext, AiAgentRegisterVO>>,
     agent_registry: Arc<AgentRegistry>,
@@ -157,6 +194,9 @@ pub struct ArmoryFactory {
     mcp_registry: Arc<McpClientRegistry>,
     /// Skills 加载路径配置 — resource 类型根目录(Java classpath 的 Rust 替代)
     skill_loader_config: SkillLoaderConfig,
+    /// 子代理调度服务 — app 级单例,跨 yml 共享 catalog,
+    /// 生命周期 = ArmoryFactory 生命周期 = App 生命周期
+    sub_agent_dispatch_service: Arc<SubAgentDispatchService>,
 }
 
 impl ArmoryFactory {
@@ -173,6 +213,7 @@ impl ArmoryFactory {
             mcp_factory,
             mcp_registry,
             skill_loader_config: SkillLoaderConfig::default(),
+            sub_agent_dispatch_service: Arc::new(SubAgentDispatchService::new()),
         }
     }
 
@@ -269,6 +310,11 @@ impl ArmoryFactory {
     /// 获取 Skills 加载路径配置（供装配链路读取）
     pub fn skill_loader_config(&self) -> &SkillLoaderConfig {
         &self.skill_loader_config
+    }
+
+    /// 获取子代理调度服务（供 ArmoryService 注入 ctx + 装配期注册 catalog）
+    pub fn sub_agent_dispatch_service(&self) -> &Arc<SubAgentDispatchService> {
+        &self.sub_agent_dispatch_service
     }
 }
 

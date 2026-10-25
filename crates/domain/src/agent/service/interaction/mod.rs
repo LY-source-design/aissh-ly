@@ -7,5 +7,7 @@
 pub mod model;
 pub mod port;
 
-pub use model::{ChooseRequest, ChooseResponse, ToolSessionId};
+pub use model::{
+    ChooseRequest, ChooseResponse, ToolSessionId, ToolTerminalSessionId, ToolUserId,
+};
 pub use port::UiChoiceChannel;

@@ -1,7 +1,7 @@
 //! AgentRunner — Domain 层的 Agent 统一接口
 //!
 //! 实现者：
-//! - EventAgent(event/agent_decorator.rs) — 装饰 rig 原生 Agent，发 Sink 事件
+//! - EventAgent(event/agent_decorator.rs) — 装饰 rig 原生 Agent,产出事件流
 //! - SequentialWorkflowRunner / LoopWorkflowRunner / ParallelWorkflowRunner — 工作流 runners
 //!
 //! 两个方法:
@@ -11,18 +11,18 @@
 //! 调用方根据 streaming flag 一个 if 选择调哪个:
 //!   if streaming { runner.run_stream(...) } else { runner.run(...).await }
 //!
-//! trait 不带默认实现 —— 每个 AgentRunner 实现者必须明确写 run_stream
-//! (因为 &dyn AgentRunner 无法 spawn 进 task 调 run(),
-//!  且流式语义需要实现者持有 sink/seq 才能正确发事件)
+//! 事件下沉不在本层:实现者只负责产出 AgentEvent 流(sequence=0 占位),
+//! 序列号分配与 sink 下沉由 runtime 层 SinkService 在消费侧统一处理。
+//! trait 不带默认实现 —— 每个 AgentRunner 实现者必须明确写 run_stream。
 
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::Stream;
+use futures::{Stream, StreamExt};
 
-use crate::agent::service::armory::event::types::AgentEvent;
+use crate::agent::service::armory::event::types::{AgentEvent, AgentEventKind};
 use crate::agent::service::context::ContextMessage;
 
 /// 流式 run 返回的事件 stream 类型(所有权的 'static stream)
@@ -85,6 +85,27 @@ pub enum AgentEntry {
     Single(Arc<dyn AgentRunner>),
     /// 子 Workflow
     Workflow(Arc<dyn AgentRunner>),
+}
+
+/// 黑盒消费事件流:收集执行输出(StepComplete/WorkflowComplete 的 output),
+/// 遇到 Error 事件转为 Err。不产出 sink 事件——子代理内部过程黑盒化,
+/// 后续需要可见性时在此处/派发工具处扩展。
+pub async fn collect_stream_output(mut stream: AgentEventStream) -> anyhow::Result<String> {
+    let mut output = String::new();
+    while let Some(ev) = stream.next().await {
+        match ev.kind {
+            AgentEventKind::StepComplete | AgentEventKind::WorkflowComplete => {
+                if let Some(o) = ev.output {
+                    output = o;
+                }
+            }
+            AgentEventKind::Error => {
+                anyhow::bail!(ev.error.unwrap_or_else(|| "agent 执行失败".to_string()));
+            }
+            _ => {}
+        }
+    }
+    Ok(output)
 }
 
 #[async_trait]

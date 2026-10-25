@@ -10,7 +10,6 @@ use futures::{SinkExt, StreamExt};
 
 use crate::agent::model::entity::armory_command::ArmoryCommandEntity;
 use crate::agent::model::valobj::agent_register::AiAgentRegisterVO;
-use crate::agent::service::armory::event::{AgentEventSink, EventSequence};
 use crate::agent::service::armory::event::types::{AgentEvent, AgentEventKind};
 use crate::agent::service::armory::factory::ArmoryDynamicContext;
 use crate::agent::service::armory::runner::{AgentEntry, AgentRunner, AgentEventStream};
@@ -27,23 +26,14 @@ use crate::impl_strategy_handler_for_multi_thread_router;
 pub struct SequentialWorkflowRunner {
     name: String,
     sub_agents: Vec<AgentEntry>,
-    sink: Arc<dyn AgentEventSink>,
-    seq: Arc<EventSequence>,
 }
 
 impl SequentialWorkflowRunner {
     pub fn new(
         name: impl Into<String>,
         sub_agents: Vec<AgentEntry>,
-        sink: Arc<dyn AgentEventSink>,
-        seq: Arc<EventSequence>,
     ) -> Self {
-        Self { name: name.into(), sub_agents, sink, seq }
-    }
-
-    async fn emit(&self, mut ev: AgentEvent) {
-        ev.sequence = self.seq.next();
-        self.sink.on_event(ev).await;
+        Self { name: name.into(), sub_agents }
     }
 
     async fn run_inner(&self, user_id: &str, session_id: &str, terminal_session_id: Option<&str>, message: String) -> anyhow::Result<String> {
@@ -69,24 +59,8 @@ impl AgentRunner for SequentialWorkflowRunner {
     async fn run(&self, user_id: &str, session_id: &str, terminal_session_id: Option<&str>, message: String) -> anyhow::Result<String> {
         tracing::info!("[Sequential:{}] start, {} agents", self.name, self.sub_agents.len());
 
-        let mut start_ev = AgentEvent::new(
-            AgentEventKind::WorkflowStart, &self.name, user_id, session_id, 0,
-        );
-        start_ev.input = Some(message.clone());
-        self.emit(start_ev).await;
-
-        let result = self.run_inner(user_id, session_id, terminal_session_id, message).await;
-
-        let mut end_ev = AgentEvent::new(
-            AgentEventKind::WorkflowComplete, &self.name, user_id, session_id, 0,
-        );
-        match &result {
-            Ok(o)  => end_ev.output = Some(o.clone()),
-            Err(e) => end_ev.error  = Some(e.to_string()),
-        }
-        self.emit(end_ev).await;
-
-        result
+        // 非流式路径不产 sink 事件(黑盒):结果由返回值传递
+        self.run_inner(user_id, session_id, terminal_session_id, message).await
     }
 
     /// 真流式串联:逐个 sub_agent 调 run_stream(),每个事件 forward 到上层 channel
@@ -104,13 +78,11 @@ impl AgentRunner for SequentialWorkflowRunner {
         let (mut tx, rx) = futures::channel::mpsc::channel::<AgentEvent>(256);
 
         tokio::spawn(async move {
-            // 1. WorkflowStart
+            // 1. WorkflowStart(sequence=0 占位,下沉由 runtime SinkService 处理)
             let mut start = AgentEvent::new(
                 AgentEventKind::WorkflowStart, &this.name, &user_id, &session_id, 0,
             );
             start.input = Some(message.clone());
-            start.sequence = this.seq.next();
-            this.sink.on_event(start.clone()).await;
             if tx.send(start).await.is_err() { return; }
 
             // 2. 逐个 sub_agent 跑 run_stream,把事件全部 forward
@@ -153,7 +125,7 @@ impl AgentRunner for SequentialWorkflowRunner {
                 if first_error.is_some() { break; }
             }
 
-            // 3. WorkflowComplete
+            // 3. WorkflowComplete(sequence=0 占位,下沉由 runtime SinkService 处理)
             let mut end = AgentEvent::new(
                 AgentEventKind::WorkflowComplete, &this.name, &user_id, &session_id, 0,
             );
@@ -161,8 +133,6 @@ impl AgentRunner for SequentialWorkflowRunner {
                 Some(e) => end.error = Some(e),
                 None    => end.output = Some(last_output),
             }
-            end.sequence = this.seq.next();
-            this.sink.on_event(end.clone()).await;
             let _ = tx.send(end).await;
         });
 
@@ -220,8 +190,6 @@ impl MultiThreadStrategyRouter<ArmoryCommandEntity, ArmoryDynamicContext, AiAgen
         let runner = SequentialWorkflowRunner::new(
             wf.name.clone(),
             sub_agents,
-            ctx.event_sink.clone(),
-            ctx.event_sequence.clone(),
         );
 
         ctx.agent_group.insert(

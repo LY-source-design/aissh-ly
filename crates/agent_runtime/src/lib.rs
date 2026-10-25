@@ -13,9 +13,11 @@ pub mod context;
 pub mod node;
 pub mod request;
 pub mod service;
+pub mod sink;
 pub mod support;
 
 pub use context::ReActContext;
 pub use request::ReActRequest;
 pub use service::AIAgentReActService;
+pub use sink::{DomainSinkHandle, SinkHandle, SinkService};
 pub use support::{AbstractAIAgentReActSupport, ReActNodeBase};

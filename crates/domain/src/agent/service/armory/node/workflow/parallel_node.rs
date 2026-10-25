@@ -1,7 +1,7 @@
 //! ParallelWorkflowRunner — 所有 sub_agents 并行跑,结果拼接
 //!
-//! 事件:run() 头尾发 WorkflowStart / WorkflowComplete(无论成功失败都发 Complete,
-//! 失败时 error 字段填上,便于前端感知工作流结束态)。
+//! 事件:run_stream() 头尾产 WorkflowStart / WorkflowComplete(无论成功失败都产 Complete,
+//! 失败时 error 字段填上,便于前端感知工作流结束态);run() 非流式路径为黑盒,不产事件。
 //!
 //! 错误传播(改动 B):任一 sub_agent 失败 → 整体返回 Err(与 Sequential 行为一致)。
 //! partial output 仍带在错误信息里便于排查。前端能通过 WorkflowComplete.error 感知失败。
@@ -14,7 +14,6 @@ use futures::SinkExt;
 
 use crate::agent::model::entity::armory_command::ArmoryCommandEntity;
 use crate::agent::model::valobj::agent_register::AiAgentRegisterVO;
-use crate::agent::service::armory::event::{AgentEventSink, EventSequence};
 use crate::agent::service::armory::event::types::{AgentEvent, AgentEventKind};
 use crate::agent::service::armory::factory::ArmoryDynamicContext;
 use crate::agent::service::armory::runner::{AgentEntry, AgentRunner, AgentEventStream};
@@ -31,23 +30,14 @@ use crate::impl_strategy_handler_for_multi_thread_router;
 pub struct ParallelWorkflowRunner {
     name: String,
     sub_agents: Vec<AgentEntry>,
-    sink: Arc<dyn AgentEventSink>,
-    seq: Arc<EventSequence>,
 }
 
 impl ParallelWorkflowRunner {
     pub fn new(
         name: impl Into<String>,
         sub_agents: Vec<AgentEntry>,
-        sink: Arc<dyn AgentEventSink>,
-        seq: Arc<EventSequence>,
     ) -> Self {
-        Self { name: name.into(), sub_agents, sink, seq }
-    }
-
-    async fn emit(&self, mut ev: AgentEvent) {
-        ev.sequence = self.seq.next();
-        self.sink.on_event(ev).await;
+        Self { name: name.into(), sub_agents }
     }
 
     /// 执行并行 sub_agents,任一失败即返回 Err(带 partial output 便于排查)
@@ -91,26 +81,8 @@ impl AgentRunner for ParallelWorkflowRunner {
     async fn run(&self, user_id: &str, session_id: &str, terminal_session_id: Option<&str>, message: String) -> anyhow::Result<String> {
         tracing::info!("[Parallel:{}] start, {} agents", self.name, self.sub_agents.len());
 
-        // WorkflowStart
-        let mut start_ev = AgentEvent::new(
-            AgentEventKind::WorkflowStart, &self.name, user_id, session_id, 0,
-        );
-        start_ev.input = Some(message.clone());
-        self.emit(start_ev).await;
-
-        let result = self.run_inner(user_id, session_id, terminal_session_id, message).await;
-
-        // WorkflowComplete(无论成功失败都发,error 字段填上)
-        let mut end_ev = AgentEvent::new(
-            AgentEventKind::WorkflowComplete, &self.name, user_id, session_id, 0,
-        );
-        match &result {
-            Ok(o)  => end_ev.output = Some(o.clone()),
-            Err(e) => end_ev.error  = Some(e.to_string()),
-        }
-        self.emit(end_ev).await;
-
-        result
+        // 非流式路径不产 sink 事件(黑盒):结果由返回值传递
+        self.run_inner(user_id, session_id, terminal_session_id, message).await
     }
 
     /// 真流式并行:FuturesUnordered merge 所有 sub_agent.run_stream 的事件
@@ -128,13 +100,11 @@ impl AgentRunner for ParallelWorkflowRunner {
         let (mut tx, rx) = futures::channel::mpsc::channel::<AgentEvent>(256);
 
         tokio::spawn(async move {
-            // 1. WorkflowStart
+            // 1. WorkflowStart(sequence=0 占位,下沉由 runtime SinkService 处理)
             let mut start = AgentEvent::new(
                 AgentEventKind::WorkflowStart, &this.name, &user_id, &session_id, 0,
             );
             start.input = Some(message.clone());
-            start.sequence = this.seq.next();
-            this.sink.on_event(start.clone()).await;
             if tx.send(start).await.is_err() { return; }
 
             // 2. FuturesUnordered merge 所有 sub_agent 的 stream
@@ -172,7 +142,7 @@ impl AgentRunner for ParallelWorkflowRunner {
                 }
             }
 
-            // 3. WorkflowComplete — 聚合所有 sub_agent output
+            // 3. WorkflowComplete(sequence=0 占位,下沉由 runtime SinkService 处理) — 聚合所有 sub_agent output
             outputs.sort_by_key(|(i, _)| *i);
             let joined = outputs.iter()
                 .map(|(i, o)| format!("[Agent {}]\n{}", i, o))
@@ -186,8 +156,6 @@ impl AgentRunner for ParallelWorkflowRunner {
                 Some(e) => end.error = Some(format!("parallel sub-agent failed: {}\npartial:\n{}", e, joined)),
                 None    => end.output = Some(joined),
             }
-            end.sequence = this.seq.next();
-            this.sink.on_event(end.clone()).await;
             let _ = tx.send(end).await;
         });
 
@@ -242,12 +210,9 @@ impl MultiThreadStrategyRouter<ArmoryCommandEntity, ArmoryDynamicContext, AiAgen
 
         let sub_agents = ctx.query_agent_list(&wf.sub_agents);
 
-        // 注入 module 级统一 sink + 全局序列号,使 runner 能发 WorkflowStart/Complete
         let runner = ParallelWorkflowRunner::new(
             wf.name.clone(),
             sub_agents,
-            ctx.event_sink.clone(),
-            ctx.event_sequence.clone(),
         );
 
         ctx.agent_group.insert(

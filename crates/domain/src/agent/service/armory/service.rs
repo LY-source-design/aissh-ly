@@ -6,13 +6,14 @@
 // 用 async 做完，把结果注入 ArmoryDynamicContext.mcp_tools，
 // 责任链里的 ChatModelNode / AgentNode 直接读取。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rig::tool::DynamicTool;
 
 use crate::agent::model::entity::armory_command::ArmoryCommandEntity;
-use crate::agent::model::valobj::agent_config::AgentConfig;
-use crate::agent::service::armory::factory::{ArmoryDynamicContext, ArmoryFactory};
+use crate::agent::model::valobj::agent_config::{AgentConfig, ToolMcp};
+use crate::agent::service::armory::factory::{ArmoryDynamicContext, ArmoryFactory, McpToolBundle};
 use crate::agent::model::valobj::agent_register::AiAgentRegisterVO;
 
 /// Agent 装配服务
@@ -35,17 +36,25 @@ impl ArmoryService {
             tracing::info!("开始装配 agent: id={}, name={}", agent_id, cfg.agent.agent_name);
 
             // === Step 1: MCP 工具预装配 (async,仅 sse/stdio) ===
+            // module 级共享层:所有 agent 默认可用
             let mcp_tools = self.init_mcp_tools(&cfg).await?;
-
-            // === Step 1.5: 本地工具收集(local 类型 DynamicTool,进程内) ===
             let local_tools = self.init_local_tools(&cfg);
 
-            // === Step 2: 创建命令 + 上下文（注入预构建好的 MCP + local 工具） ===
+            // === Step 1.5: agent 级增量装配 ===
+            // agents[].tool-mcp-list 非空时,该 agent 工具集 = module 共享层 + agent 自有层
+            // (未配置 agent 级列表的 agent 不进 map,直接用 module 级共享,行为不变)
+            let agent_mcp_tools = self.init_agent_mcp_tools(&cfg, &mcp_tools).await?;
+            let agent_local_tools = self.init_agent_local_tools(&cfg, &local_tools);
+
+            // === Step 2: 创建命令 + 上下文（注入预构建好的 MCP + local 工具 + 子代理调度服务） ===
             let cmd = ArmoryCommandEntity::new(cfg);
             let ctx: ArmoryDynamicContext = self.factory
                 .create_context(&cmd.config.module)
                 .with_mcp_tools(mcp_tools)
-                .with_local_tools(local_tools);
+                .with_local_tools(local_tools)
+                .with_agent_mcp_tools(agent_mcp_tools)
+                .with_agent_local_tools(agent_local_tools)
+                .with_sub_agent_dispatch_service(self.factory.sub_agent_dispatch_service().clone());
 
             // === Step 3: 从 NodeRegistry 拿 RootNode，启动同步责任链 ===
             let root_node = self.factory.node_registry().get("rootNode")
@@ -59,22 +68,53 @@ impl ArmoryService {
         Ok(())
     }
 
-    /// 异步初始化 MCP 工具 — 根据 ChatModel.tool_mcp_list 逐个连接
+    /// 异步初始化 MCP 工具 — 根据 ChatModel.tool_mcp_list 逐个连接（module 级默认）
     ///
     /// 返回的 Vec<McpToolBundle> 包含：
     /// - Vec<rmcp::model::Tool> ：工具定义列表
     /// - ServerSink (Peer<RoleClient>) ：用于后续 call_tool 调用
     /// RunningService 被注册到 McpClientRegistry 防 drop，生命周期 = App 生命周期
-    async fn init_mcp_tools(&self, cfg: &AgentConfig) -> anyhow::Result<Vec<crate::agent::service::armory::factory::McpToolBundle>> {
+    async fn init_mcp_tools(&self, cfg: &AgentConfig) -> anyhow::Result<Vec<McpToolBundle>> {
         let tool_mcp_list = &cfg.module.chat_model.tool_mcp_list;
         if tool_mcp_list.is_empty() {
             tracing::info!("ChatModel 未配置 tool-mcp-list，跳过 MCP 初始化");
             return Ok(Vec::new());
         }
+        self.connect_mcp_list(tool_mcp_list).await
+    }
 
+    /// agent 级 MCP 增量装配 — 给 agents[].tool-mcp-list 非空的 agent 独立连接
+    ///
+    /// 增量语义:agent 的工具集 = module 级共享层(module_bundles 克隆)+ agent 自有层
+    /// (connect_mcp_list 连接)。module 级为空时退化为该 agent 独占自有列表。
+    /// 未配置 agent 级列表的 agent 不进 map(直接用 module 级共享,行为不变)。
+    async fn init_agent_mcp_tools(
+        &self,
+        cfg: &AgentConfig,
+        module_bundles: &[McpToolBundle],
+    ) -> anyhow::Result<HashMap<String, Vec<McpToolBundle>>> {
+        let mut map: HashMap<String, Vec<McpToolBundle>> = HashMap::new();
+        for agent in &cfg.module.agents {
+            if agent.tool_mcp_list.is_empty() {
+                continue;
+            }
+            tracing::info!(
+                "agent '{}' 配置了独立 tool-mcp-list({} 个 MCP 条目),按 agent 增量装配",
+                agent.name,
+                agent.tool_mcp_list.len()
+            );
+            let mut bundles = module_bundles.to_vec();
+            bundles.extend(self.connect_mcp_list(&agent.tool_mcp_list).await?);
+            map.insert(agent.name.clone(), bundles);
+        }
+        Ok(map)
+    }
+
+    /// 按 MCP 列表异步连接（sse/stdio），返回 bundles — module 级与 agent 级共用
+    async fn connect_mcp_list(&self, tool_mcp_list: &[ToolMcp]) -> anyhow::Result<Vec<McpToolBundle>> {
         let mcp_factory = self.factory.mcp_factory();
         let mcp_registry = self.factory.mcp_registry();
-        let mut all_bundles: Vec<crate::agent::service::armory::factory::McpToolBundle> = Vec::new();
+        let mut all_bundles: Vec<McpToolBundle> = Vec::new();
 
         for tool_mcp in tool_mcp_list {
             // local 类型不走 rmcp,跳过(由 init_local_tools 单独收集为 DynamicTool)
@@ -130,7 +170,32 @@ impl ArmoryService {
         if tool_mcp_list.is_empty() {
             return Vec::new();
         }
+        self.collect_local_tools(tool_mcp_list)
+    }
 
+    /// agent 级 local 工具增量装配 — 给 agents[].tool-mcp-list 非空的 agent 独立收集
+    ///
+    /// 增量语义:agent 的 local 工具 = module 级共享层(module_local 克隆)+ agent 自有层。
+    /// 未配置 agent 级列表的 agent 不进 map(直接用 module 级共享,行为不变)。
+    fn init_agent_local_tools(
+        &self,
+        cfg: &AgentConfig,
+        module_local: &[DynamicTool],
+    ) -> HashMap<String, Vec<DynamicTool>> {
+        let mut map: HashMap<String, Vec<DynamicTool>> = HashMap::new();
+        for agent in &cfg.module.agents {
+            if agent.tool_mcp_list.is_empty() {
+                continue;
+            }
+            let mut tools = module_local.to_vec();
+            tools.extend(self.collect_local_tools(&agent.tool_mcp_list));
+            map.insert(agent.name.clone(), tools);
+        }
+        map
+    }
+
+    /// 从 MCP 列表收集 local 类型 DynamicTool — module 级与 agent 级共用
+    fn collect_local_tools(&self, tool_mcp_list: &[ToolMcp]) -> Vec<DynamicTool> {
         let registry = self.factory.local_tool_registry();
         let mut tools: Vec<DynamicTool> = Vec::new();
 

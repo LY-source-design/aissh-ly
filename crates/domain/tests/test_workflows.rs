@@ -58,7 +58,7 @@ async fn run_once(factory: &Arc<ArmoryFactory>, agent_id: &str, msg: &str) -> St
 
     tracing::info!("running agent_id={}, msg={}", agent_id, msg);
     vo.runner
-        .run("test-user", "test-session", msg.to_string())
+        .run("test-user", "test-session", None, msg.to_string())
         .await
         .unwrap_or_else(|e| panic!("run 失败: {}", e))
 }

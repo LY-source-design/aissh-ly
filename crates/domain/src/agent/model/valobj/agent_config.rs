@@ -88,7 +88,26 @@ pub struct Module {
     /// 多 Agent 工作流配置（对应 Java Module.AgentWorkflows）
     #[serde(default, rename = "agent-workflows")]
     pub agent_workflows: Vec<AgentWorkflow>,
+    /// 子代理调度配置（对应 Java Module.SubAgents）— 父 agent 运行期指派子 agent 执行任务
+    #[serde(default, rename = "sub-agents")]
+    pub sub_agents: Vec<SubAgentConfig>,
     pub runner: Runner,
+}
+
+/// 子代理配置（对应 yml module.sub-agents 条目，对应 Java Module.SubAgents）
+///
+/// 为父 agent 挂载子代理调度工具：单派发工具(名=子 agent 名) +
+/// 批量派发工具(batchDispatchSubAgents) + 动态计划派发工具(dynamicPlanDispatch)。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct SubAgentConfig {
+    /// 父 agent 名（引用 agents[].name）
+    pub agent: String,
+    /// 子代理名列表（引用 agents[].name）
+    #[serde(default, rename = "sub-agents")]
+    pub sub_agents: Vec<String>,
+    /// 可选：覆盖单派发工具的默认描述（默认取子 agent 的 description）
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -206,6 +225,16 @@ pub struct Agent {
     pub description: String,
     #[serde(rename = "output-key")]
     pub output_key: Option<String>,
+    /// agent 级 MCP 列表（对应 Java ChatModel.ToolMcp）
+    /// 增量语义：非空时该 agent 的工具集 = module.chat-model.tool-mcp-list + 本列表；
+    /// module 级置空时退化为该 agent 独占本列表
+    #[serde(default, rename = "tool-mcp-list")]
+    pub tool_mcp_list: Vec<ToolMcp>,
+    /// agent 级 Skills 列表（对应 Java ChatModel.ToolSkills）
+    /// 增量语义：非空时该 agent 的 Skills = module.chat-model.tool-skills-list + 本列表；
+    /// module 级置空时退化为该 agent 独占本列表
+    #[serde(default, rename = "tool-skills-list")]
+    pub tool_skills_list: Vec<ToolSkills>,
 }
 
 /// Agent 工作流配置（对应 Java Module.AgentWorkflow）

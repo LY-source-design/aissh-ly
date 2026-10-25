@@ -1,7 +1,7 @@
 //! LoopWorkflowRunner — 循环跑单个 sub_agent,直到输出包含 finish 或达 max_iterations
 //!
-//! 事件:run() 头尾发 WorkflowStart / WorkflowComplete(无论成功失败都发 Complete,
-//! 失败时 error 字段填上,便于前端感知工作流结束态)。
+//! 事件:run_stream() 头尾产 WorkflowStart / WorkflowComplete(无论成功失败都产 Complete,
+//! 失败时 error 字段填上,便于前端感知工作流结束态);run() 非流式路径为黑盒,不产事件。
 
 use std::sync::Arc;
 
@@ -10,7 +10,6 @@ use futures::{SinkExt, StreamExt};
 
 use crate::agent::model::entity::armory_command::ArmoryCommandEntity;
 use crate::agent::model::valobj::agent_register::AiAgentRegisterVO;
-use crate::agent::service::armory::event::{AgentEventSink, EventSequence};
 use crate::agent::service::armory::event::types::{AgentEvent, AgentEventKind};
 use crate::agent::service::armory::factory::ArmoryDynamicContext;
 use crate::agent::service::armory::runner::{AgentEntry, AgentRunner, AgentEventStream};
@@ -28,8 +27,6 @@ pub struct LoopWorkflowRunner {
     name: String,
     sub_agent: AgentEntry,
     max_iterations: u32,
-    sink: Arc<dyn AgentEventSink>,
-    seq: Arc<EventSequence>,
 }
 
 impl LoopWorkflowRunner {
@@ -37,21 +34,12 @@ impl LoopWorkflowRunner {
         name: impl Into<String>,
         sub_agent: AgentEntry,
         max_iterations: u32,
-        sink: Arc<dyn AgentEventSink>,
-        seq: Arc<EventSequence>,
     ) -> Self {
         Self {
             name: name.into(),
             sub_agent,
             max_iterations: if max_iterations == 0 { 5 } else { max_iterations },
-            sink,
-            seq,
         }
-    }
-
-    async fn emit(&self, mut ev: AgentEvent) {
-        ev.sequence = self.seq.next();
-        self.sink.on_event(ev).await;
     }
 
     async fn run_inner(&self, user_id: &str, session_id: &str, terminal_session_id: Option<&str>, message: String) -> anyhow::Result<String> {
@@ -84,26 +72,8 @@ impl AgentRunner for LoopWorkflowRunner {
     async fn run(&self, user_id: &str, session_id: &str, terminal_session_id: Option<&str>, message: String) -> anyhow::Result<String> {
         tracing::info!("[Loop:{}] start, max={}", self.name, self.max_iterations);
 
-        // WorkflowStart(把 max_iterations 带进 input,便于前端展示)
-        let mut start_ev = AgentEvent::new(
-            AgentEventKind::WorkflowStart, &self.name, user_id, session_id, 0,
-        );
-        start_ev.input = Some(format!("max_iterations={}\n{}", self.max_iterations, message));
-        self.emit(start_ev).await;
-
-        let result = self.run_inner(user_id, session_id, terminal_session_id, message).await;
-
-        // WorkflowComplete(无论成功失败都发,error 字段填上)
-        let mut end_ev = AgentEvent::new(
-            AgentEventKind::WorkflowComplete, &self.name, user_id, session_id, 0,
-        );
-        match &result {
-            Ok(o)  => end_ev.output = Some(o.clone()),
-            Err(e) => end_ev.error  = Some(e.to_string()),
-        }
-        self.emit(end_ev).await;
-
-        result
+        // 非流式路径不产 sink 事件(黑盒):结果由返回值传递
+        self.run_inner(user_id, session_id, terminal_session_id, message).await
     }
 
     /// 真流式循环:每次迭代都调 run_stream,事件逐个 forward
@@ -121,13 +91,11 @@ impl AgentRunner for LoopWorkflowRunner {
         let (mut tx, rx) = futures::channel::mpsc::channel::<AgentEvent>(256);
 
         tokio::spawn(async move {
-            // 1. WorkflowStart
+            // 1. WorkflowStart(sequence=0 占位,下沉由 runtime SinkService 处理)
             let mut start = AgentEvent::new(
                 AgentEventKind::WorkflowStart, &this.name, &user_id, &session_id, 0,
             );
             start.input = Some(format!("max_iterations={}\n{}", this.max_iterations, message));
-            start.sequence = this.seq.next();
-            this.sink.on_event(start.clone()).await;
             if tx.send(start).await.is_err() { return; }
 
             // 2. 循环跑 sub_agent.run_stream(),每次迭代事件全部 forward
@@ -168,7 +136,7 @@ impl AgentRunner for LoopWorkflowRunner {
                 current_input = last_output.clone();
             }
 
-            // 3. WorkflowComplete
+            // 3. WorkflowComplete(sequence=0 占位,下沉由 runtime SinkService 处理)
             let final_output = if finished {
                 // 从 last_output 中清理掉 finish 标记
                 last_output.lines()
@@ -186,8 +154,6 @@ impl AgentRunner for LoopWorkflowRunner {
                 Some(e) => end.error = Some(e),
                 None    => end.output = Some(final_output),
             }
-            end.sequence = this.seq.next();
-            this.sink.on_event(end.clone()).await;
             let _ = tx.send(end).await;
         });
 
@@ -250,13 +216,10 @@ impl MultiThreadStrategyRouter<ArmoryCommandEntity, ArmoryDynamicContext, AiAgen
 
         let max_iterations = if wf.max_iterations == 0 { 5 } else { wf.max_iterations };
 
-        // 注入 module 级统一 sink + 全局序列号,使 runner 能发 WorkflowStart/Complete
         let runner = LoopWorkflowRunner::new(
             wf.name.clone(),
             sub_agent,
             max_iterations,
-            ctx.event_sink.clone(),
-            ctx.event_sequence.clone(),
         );
 
         ctx.agent_group.insert(

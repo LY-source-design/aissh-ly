@@ -1,11 +1,14 @@
-//! EventAgent — 装饰 rig 原生 Agent,拦截全生命周期的流式输出
+//! EventAgent — 纯 rig→AgentEvent 适配器,拦截全生命周期的流式输出
 //!
 //! 核心:调 Agent.runner(message).stream().await,逐个消费 MultiTurnStreamItem
-//! 把每个 item 转成 AgentEvent 发给 sink。
+//! 把每个 item 转成 AgentEvent 推给上层 stream。
 //!
 //! 两个入口:
-//! - run():非流式,内部消费完 stream,攒成 String 返回。事件同步发 sink
-//! - run_stream():流式,spawn task 消费 stream,事件同时发 sink + 推 mpsc channel 给上层
+//! - run():非流式,内部走 run_stream + 黑盒收集,攒成 String 返回
+//! - run_stream():流式,spawn task 消费 stream,推 mpsc channel 给上层
+//!
+//! 本类不持有 sink/seq,不含事件下沉业务代码;序列号分配与 sink 下沉由
+//! runtime 层 SinkService 在消费侧统一处理。
 //!
 //! 关键设计:把 stream item 转换逻辑抽成纯函数 convert_stream_item,返回 Vec<AgentEvent>
 //! 两个入口都调它,避免逻辑重复。
@@ -16,31 +19,20 @@ use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
 
 use super::types::{AgentEvent, AgentEventKind};
-use super::{AgentEventSink, EventSequence};
-use crate::agent::service::armory::runner::{AgentEventStream, AgentRunner as DomainAgentRunner};
+use crate::agent::service::armory::runner::{
+    AgentEventStream, AgentRunner as DomainAgentRunner, collect_stream_output,
+};
 use crate::agent::service::context::ContextMessage;
-use crate::agent::service::interaction::ToolSessionId;
+use crate::agent::service::interaction::{ToolSessionId, ToolTerminalSessionId, ToolUserId};
 
 pub struct EventAgent {
     agent: Arc<rig::agent::Agent>,
     agent_name: String,
-    sink: Arc<dyn AgentEventSink>,
-    seq: Arc<EventSequence>,
 }
 
 impl EventAgent {
-    pub fn new(
-        agent: Arc<rig::agent::Agent>,
-        agent_name: impl Into<String>,
-        sink: Arc<dyn AgentEventSink>,
-        seq: Arc<EventSequence>,
-    ) -> Self {
-        Self {
-            agent,
-            agent_name: agent_name.into(),
-            sink,
-            seq,
-        }
+    pub fn new(agent: Arc<rig::agent::Agent>, agent_name: impl Into<String>) -> Self {
+        Self { agent, agent_name: agent_name.into() }
     }
 
     pub fn agent_name(&self) -> &str { &self.agent_name }
@@ -66,9 +58,15 @@ impl EventAgent {
         }
     }
 
-    async fn emit(&self, mut event: AgentEvent) {
-        event.sequence = self.seq.next();
-        self.sink.on_event(event).await;
+    /// 非流式入口:统一走 run_stream + 黑盒收集(与非流式子代理路径同一模式)
+    async fn run_with_events(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        terminal_session_id: Option<&str>,
+        message: String,
+    ) -> anyhow::Result<String> {
+        collect_stream_output(self.run_stream(user_id, session_id, terminal_session_id, message)).await
     }
 
     /// 把一个 rig MultiTurnStreamItem 转成 0~N 个 AgentEvent(纯函数,不持有状态)
@@ -158,87 +156,14 @@ impl EventAgent {
         events
     }
 
-    /// 非流式入口:消费完 stream,逐个发 sink,攒成 String 返回
-    async fn run_with_events(
-        &self,
-        user_id: &str,
-        session_id: &str,
-        terminal_session_id: Option<&str>,
-        message: String,
-    ) -> anyhow::Result<String> {
-        // terminal_session_id 注入到消息前缀(对齐 Java AiCallNode 绑定 + PromptService 注入)
-        if let Some(tid) = terminal_session_id {
-            tracing::info!("[EventAgent:{}] terminal_session_id={}", self.agent_name, tid);
-        }
-        let full_message = Self::inject_terminal_context(message.clone(), terminal_session_id);
-
-        let mut start_ev = AgentEvent::new(
-            AgentEventKind::StepStart, &self.agent_name, user_id, session_id, 0,
-        );
-        start_ev.input = Some(message.clone()); // 日志记原始消息
-        self.emit(start_ev).await;
-
-        let mut collected_text = String::new();
-        // 注入会话标识:choose 工具经 ToolContext 读取,用于定位前端 WebSocket 连接
-        let mut tool_ctx = rig::tool::ToolContext::new();
-        tool_ctx.insert(ToolSessionId(session_id.to_string()));
-        let mut stream = self
-            .agent
-            .runner(full_message)
-            .tool_context(tool_ctx)
-            .stream()
-            .await;
-
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(stream_item) => {
-                    let events = Self::convert_stream_item(
-                        stream_item, &self.agent_name, user_id, session_id, &mut collected_text,
-                    );
-                    for ev in events {
-                        self.emit(ev).await;
-                    }
-                }
-                Err(e) => {
-                    let mut err_ev = AgentEvent::new(
-                        AgentEventKind::Error, &self.agent_name, user_id, session_id, 0,
-                    );
-                    err_ev.error = Some(e.to_string());
-                    self.emit(err_ev).await;
-                    return Err(anyhow::anyhow!("stream error: {}", e));
-                }
-            }
-        }
-
-        let mut complete_ev = AgentEvent::new(
-            AgentEventKind::StepComplete, &self.agent_name, user_id, session_id, 0,
-        );
-        complete_ev.output = Some(collected_text.clone());
-        self.emit(complete_ev).await;
-
-        Ok(collected_text)
-    }
-
-    /// 流式入口辅助:在 spawn task 里发 event 到 sink + 推 channel
-    /// 返回 true 表示正常继续,false 表示遇到错误应中止
-    async fn push_event(
-        tx: &mut futures::channel::mpsc::Sender<AgentEvent>,
-        sink: &Arc<dyn AgentEventSink>,
-        seq: &Arc<EventSequence>,
-        mut ev: AgentEvent,
-    ) -> bool {
-        ev.sequence = seq.next();
-        // 先发 sink(日志先记),再推 channel(给上层 stream)
-        sink.on_event(ev.clone()).await;
-        // 推 channel 失败说明上层已 drop,返回 false 中止
-        tx.send(ev).await.is_ok()
-    }
-
     /// 流式事件流的底层 spawn 实现 — run_stream / run_stream_with_history 共用。
     ///
     /// `rig_history` 非空时经 rig [`AgentRunner::history`](rig::agent::AgentRunner::history)
     /// 注入,显式 history 一旦传入即完全 bypass rig 原生记忆系统(不 load 不 save);
     /// 为空则走 rig 默认无历史路径,等价改造前行为。
+    ///
+    /// 本层只产出事件(sequence=0 占位),序列号分配与 sink 下沉由 runtime 层
+    /// SinkService 在消费侧统一处理。
     fn spawn_event_stream(
         &self,
         user_id: &str,
@@ -249,16 +174,14 @@ impl EventAgent {
     ) -> AgentEventStream {
         let agent = self.agent.clone();
         let name = self.agent_name.clone();
-        let sink = self.sink.clone();
-        let seq = self.seq.clone();
         let user_id = user_id.to_string();
         let session_id = session_id.to_string();
         let terminal_session_id = terminal_session_id.map(|s| s.to_string());
 
         let (mut tx, rx) = futures::channel::mpsc::channel::<AgentEvent>(128);
 
-        // spawn task:消费 rig stream,逐个 event 发 sink + 推 channel
-        // sink 和 stream 两路并发事件,保证 LoggingSink/RecordingSink/BroadcastSink 全部能收到
+        // spawn task:消费 rig stream,逐个 event 推 channel(sequence=0 占位,
+        // 序列号分配与 sink 下沉由 runtime SinkService 在消费侧统一处理)
         tokio::spawn(async move {
             // terminal_session_id 注入到消息前缀(对齐 Java AiCallNode 绑定 + PromptService 注入)
             if let Some(ref tid) = terminal_session_id {
@@ -269,20 +192,27 @@ impl EventAgent {
                 terminal_session_id.as_deref(),
             );
 
-            // 1. StepStart → sink + tx
+            // 1. StepStart → tx
             let mut start = AgentEvent::new(
                 AgentEventKind::StepStart, &name, &user_id, &session_id, 0,
             );
             start.input = Some(message); // 日志记原始消息
-            if !Self::push_event(&mut tx, &sink, &seq, start).await {
+            if tx.send(start).await.is_err() {
                 return; // 上层已 drop,中止
             }
 
-            // 2. 消费 rig stream,每个 item 转 events,逐个发 sink + tx
+            // 2. 消费 rig stream,每个 item 转 events,逐个推 tx
             let mut collected_text = String::new();
             // 注入会话标识:choose 工具经 ToolContext 读取,用于定位前端 WebSocket 连接
+            // 注入用户标识:子代理调度工具经 ToolContext 读取,保证子 agent 事件 user_id 归属正确
+            // 注入终端会话标识:子代理调度工具经 ToolContext 读取,透传给子 agent,
+            // 使子 agent 的 executeCommand 能拿到真实 terminalSessionId
             let mut tool_ctx = rig::tool::ToolContext::new();
             tool_ctx.insert(ToolSessionId(session_id.clone()));
+            tool_ctx.insert(ToolUserId(user_id.clone()));
+            if let Some(ref tid) = terminal_session_id {
+                tool_ctx.insert(ToolTerminalSessionId(tid.clone()));
+            }
             // 非空 rig_history 经 .history() 注入,绕过 rig 原生记忆;空则走默认
             let runner = agent.runner(full_message);
             let runner = if rig_history.is_empty() {
@@ -299,7 +229,7 @@ impl EventAgent {
                             stream_item, &name, &user_id, &session_id, &mut collected_text,
                         );
                         for ev in events {
-                            if !Self::push_event(&mut tx, &sink, &seq, ev).await {
+                            if tx.send(ev).await.is_err() {
                                 return; // 上层已 drop,中止
                             }
                         }
@@ -309,18 +239,18 @@ impl EventAgent {
                             AgentEventKind::Error, &name, &user_id, &session_id, 0,
                         );
                         err.error = Some(e.to_string());
-                        let _ = Self::push_event(&mut tx, &sink, &seq, err).await;
+                        let _ = tx.send(err).await;
                         return; // 错误中止
                     }
                 }
             }
 
-            // 3. StepComplete → sink + tx
+            // 3. StepComplete → tx
             let mut end = AgentEvent::new(
                 AgentEventKind::StepComplete, &name, &user_id, &session_id, 0,
             );
             end.output = Some(collected_text.clone());
-            let _ = Self::push_event(&mut tx, &sink, &seq, end).await;
+            let _ = tx.send(end).await;
             // tx drop 后,rx 自然结束,上层 stream 收到 None
         });
 

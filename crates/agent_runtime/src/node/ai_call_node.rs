@@ -3,7 +3,9 @@
 //! 职责：
 //! 1. 富化消息（调 ContextService::build_prompt_context）
 //! 2. 剪裁历史记忆（ctx.history_memory 经 trim_history）→ 转化为 history 参数喂 EventAgent
-//!    的 run_stream_with_history（显式 history bypass rig 原生记忆）
+//!    的 run_stream_with_history（显式 history bypass rig 原生记忆系统）
+//! 2.5. runner 返回的事件流经 SinkService.attach()：流经每个事件时分配序列号并
+//!     逐层下沉（"流经即下沉"），事件本体原样进入后续聚合/下发流程
 //! 3. 流式片段按语义合并为本轮消息（merge_event_into_turn 累加成整条），
 //!    追加到 current_turn_messages
 //! 4. 路由到 UserFeedbackNode 做后处理
@@ -26,6 +28,7 @@ use futures::StreamExt;
 
 use crate::context::{hist_to_entry, hist_to_mem, merge_event_into_turn, ReActContext};
 use crate::request::ReActRequest;
+use crate::sink::SinkService;
 
 pub struct AiCallNode {
     registry: Arc<NodeRegistry<ReActRequest, ReActContext, AgentEventStream>>,
@@ -83,6 +86,11 @@ impl MultiThreadStrategyRouter<ReActRequest, ReActContext, AgentEventStream> for
         let history_memory = ctx.history_memory.clone();
         // 里程碑跟踪器（本轮 detect 写入，与 MileStoneProvider 共享）
         let tracker = ctx.milestone_tracker.clone();
+        // 事件下沉服务（流经即下沉：序列号分配 + 逐层 sink 处理，事件本体不变）
+        let sink_service = SinkService::from_domain_sink(
+            ctx.event_sink.clone(),
+            ctx.event_sequence.clone(),
+        );
 
         tokio::spawn(async move {
             // ===== 1. 富化消息 =====
@@ -112,13 +120,14 @@ impl MultiThreadStrategyRouter<ReActRequest, ReActContext, AgentEventStream> for
             // 再以 ContextMessage 形态传入 run_stream_with_history（EventAgent 内部映射为
             // rig::completion::Message 并经 .history() bypass rig 原生记忆系统）
             let trimmed = context_service.trim_history(&history_memory, 0);
-            let mut stream = runner.run_stream_with_history(
+            // 流经即下沉：attach 后每个事件先分配序列号、逐层经 sink 处理，再原样进入聚合
+            let mut stream = sink_service.attach(runner.run_stream_with_history(
                 &user_id,
                 &session_id,
                 terminal_session_id.as_deref(),
                 final_message,
                 &trimmed,
-            );
+            ));
 
             // ===== 3. 流式片段聚合成整条消息（同一条回复只落 1 行）=====
             while let Some(ev) = stream.next().await {

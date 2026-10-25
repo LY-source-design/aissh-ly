@@ -20,5 +20,7 @@ pub use service::context::{
     MileStoneTracker, SessionMemoryRepository, SessionMeta, SystemInfoContextProvider,
 };
 pub use model::valobj::prompt_context::PromptContextVO;
-pub use service::interaction::{ChooseRequest, ChooseResponse, ToolSessionId, UiChoiceChannel};
+pub use service::interaction::{
+    ChooseRequest, ChooseResponse, ToolSessionId, ToolTerminalSessionId, UiChoiceChannel,
+};
 pub use service::waiter_service::WaiterService;
