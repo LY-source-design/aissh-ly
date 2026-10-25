@@ -97,6 +97,28 @@ impl AgentEventSink for LoggingSink {
                     event.output_tokens.unwrap_or(0)
                 )
             }
+            super::types::AgentEventKind::SubAgentStart => {
+                let tasks = event.input.as_deref().unwrap_or("");
+                let tasks = truncate_chars(tasks, 120);
+                tracing::info!(
+                    "[evt#{}] SubAgentStart: {} (dispatch={}) tasks: {}",
+                    event.sequence,
+                    event.agent_name,
+                    event.dispatch_id.as_deref().unwrap_or("?"),
+                    tasks
+                )
+            }
+            super::types::AgentEventKind::SubAgentComplete => {
+                let out = event.output.as_deref().unwrap_or("");
+                let out = truncate_chars(out, 120);
+                tracing::info!(
+                    "[evt#{}] SubAgentComplete: {} (dispatch={}) → {}",
+                    event.sequence,
+                    event.agent_name,
+                    event.dispatch_id.as_deref().unwrap_or("?"),
+                    out
+                )
+            }
         }
     }
 }

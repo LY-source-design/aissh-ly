@@ -8,6 +8,7 @@ pub mod model;
 pub mod port;
 
 pub use model::{
-    ChooseRequest, ChooseResponse, ToolSessionId, ToolTerminalSessionId, ToolUserId,
+    ChooseRequest, ChooseResponse, ToolEventTx, ToolParentAgentName, ToolSessionId,
+    ToolTerminalSessionId, ToolUserId,
 };
 pub use port::UiChoiceChannel;

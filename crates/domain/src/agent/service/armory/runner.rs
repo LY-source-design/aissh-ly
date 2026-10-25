@@ -20,9 +20,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::{Stream, StreamExt};
+use futures::{SinkExt, Stream, StreamExt};
 
-use crate::agent::service::armory::event::types::{AgentEvent, AgentEventKind};
+use crate::agent::service::armory::event::types::{AgentEvent, AgentEventKind, AgentKind};
 use crate::agent::service::context::ContextMessage;
 
 /// 流式 run 返回的事件 stream 类型(所有权的 'static stream)
@@ -108,6 +108,69 @@ pub async fn collect_stream_output(mut stream: AgentEventStream) -> anyhow::Resu
     Ok(output)
 }
 
+/// 派发标记: 子代理事件打标字段(只填充缺失字段, 不覆盖深层派发已有标记 —— D4)
+#[derive(Debug, Clone)]
+pub struct SubAgentMark {
+    /// 派发批次 id(派发工具生成, 一次工具调用一个)
+    pub dispatch_id: String,
+    /// 直接父级 agent 名
+    pub parent_agent_name: String,
+    /// 批量/计划内的子任务 id; 单派发为 None
+    pub task_id: Option<String>,
+}
+
+/// 子代理事件流转发消费 —— 替代 collect_stream_output 在派发路径的角色:
+/// 每条事件先 enrich(agent_kind=Sub + dispatch_id/parent/task_id),
+/// 经 event_tx 转发进根事件流(seq 分配/sink 下沉/SSE 出口由既有链路
+/// SinkService.attach → 控制器自动完成),
+/// 同时照常收集 StepComplete/WorkflowComplete 的 output、遇 Error 中止。
+///
+/// - `event_tx` 为 None 时退化为纯黑盒收集(兼容无注入场景);
+/// - `forward_stream_chunks` 控制子代理流式文本是否透出(默认 false 降噪);
+/// - 转发失败(根流已断/客户端断开)不阻断 output 收集 —— 工具结果仍正常返回给模型;
+/// - enrich 只打标未打标事件(`dispatch_id.is_none()`), 嵌套派发时深层事件
+///   已带自身归属, 不被上层覆盖(D4)。
+pub async fn forward_stream_output(
+    mut stream: AgentEventStream,
+    event_tx: Option<futures::channel::mpsc::Sender<AgentEvent>>,
+    mark: &SubAgentMark,
+    forward_stream_chunks: bool,
+) -> anyhow::Result<String> {
+    let mut output = String::new();
+    while let Some(mut ev) = stream.next().await {
+        // enrich: 仅打标未打标事件(D4)
+        if ev.dispatch_id.is_none() {
+            ev.agent_kind = AgentKind::Sub;
+            ev.dispatch_id = Some(mark.dispatch_id.clone());
+            ev.parent_agent_name = Some(mark.parent_agent_name.clone());
+            ev.task_id = mark.task_id.clone();
+        }
+        // 转发(流式文本默认丢弃, 见配置 forward-stream-chunks)
+        let drop_chunk =
+            matches!(ev.kind, AgentEventKind::StreamChunk) && !forward_stream_chunks;
+        if !drop_chunk {
+            if let Some(tx) = &event_tx {
+                let mut tx = tx.clone();
+                if tx.send(ev.clone()).await.is_err() {
+                    // 根流已断(客户端断开): 停止转发, 继续收集 output
+                }
+            }
+        }
+        match ev.kind {
+            AgentEventKind::StepComplete | AgentEventKind::WorkflowComplete => {
+                if let Some(o) = ev.output {
+                    output = o;
+                }
+            }
+            AgentEventKind::Error => {
+                anyhow::bail!(ev.error.unwrap_or_else(|| "agent 执行失败".to_string()));
+            }
+            _ => {}
+        }
+    }
+    Ok(output)
+}
+
 #[async_trait]
 impl AgentRunner for AgentEntry {
     async fn run(
@@ -170,5 +233,167 @@ impl AgentRegistry {
     /// 返回所有已注册 agent 的克隆快照
     pub fn list_all(&self) -> Vec<(String, crate::agent::model::valobj::agent_register::AiAgentRegisterVO)> {
         self.map.read().iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(kind: AgentEventKind) -> AgentEvent {
+        AgentEvent::new(kind, "sub-agent", "u1", "s1", 0)
+    }
+
+    fn stream_of(events: Vec<AgentEvent>) -> AgentEventStream {
+        Box::pin(futures::stream::iter(events))
+    }
+
+    fn mark() -> SubAgentMark {
+        SubAgentMark {
+            dispatch_id: "disp-1".to_string(),
+            parent_agent_name: "root-agent".to_string(),
+            task_id: Some("task-1".to_string()),
+        }
+    }
+
+    /// enrich 未打标事件(D4)+ 收集 output + 转发进 tx
+    #[test]
+    fn forward_enriches_unmarked_events_and_collects_output() {
+        let (tx, mut rx) = futures::channel::mpsc::channel::<AgentEvent>(128);
+        let mut start = ev(AgentEventKind::StepStart);
+        start.input = Some("子任务描述".to_string());
+        let mut done = ev(AgentEventKind::StepComplete);
+        done.output = Some("最终产出".to_string());
+
+        let out = futures::executor::block_on(forward_stream_output(
+            stream_of(vec![start, done]),
+            Some(tx),
+            &mark(),
+            false,
+        ))
+        .expect("应成功");
+
+        assert_eq!(out, "最终产出");
+
+        let mut forwarded = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            forwarded.push(e);
+        }
+        assert_eq!(forwarded.len(), 2);
+        for e in &forwarded {
+            assert_eq!(e.agent_kind, AgentKind::Sub);
+            assert_eq!(e.dispatch_id.as_deref(), Some("disp-1"));
+            assert_eq!(e.parent_agent_name.as_deref(), Some("root-agent"));
+            assert_eq!(e.task_id.as_deref(), Some("task-1"));
+        }
+    }
+
+    /// D4: 深层(嵌套派发)事件已带标记, 不被上层覆盖
+    #[test]
+    fn forward_keeps_deep_markers() {
+        let (tx, mut rx) = futures::channel::mpsc::channel::<AgentEvent>(128);
+        let mut deep = ev(AgentEventKind::ToolCall);
+        deep.dispatch_id = Some("deep-disp".to_string());
+        deep.parent_agent_name = Some("mid-agent".to_string());
+        deep.task_id = Some("deep-task".to_string());
+        deep.tool_name = Some("read_file".to_string());
+
+        futures::executor::block_on(forward_stream_output(
+            stream_of(vec![deep]),
+            Some(tx),
+            &mark(),
+            false,
+        ))
+        .expect("应成功");
+
+        let got = rx.try_recv().ok().expect("应有 1 条转发事件");
+        assert_eq!(got.dispatch_id.as_deref(), Some("deep-disp"));
+        assert_eq!(got.parent_agent_name.as_deref(), Some("mid-agent"));
+        assert_eq!(got.task_id.as_deref(), Some("deep-task"));
+    }
+
+    /// StreamChunk 默认不透出; 开启 forward_stream_chunks 后透出
+    #[test]
+    fn forward_stream_chunk_gating() {
+        let m = mark();
+        let mut chunk = ev(AgentEventKind::StreamChunk);
+        chunk.content = Some("hello".to_string());
+
+        let (tx, mut rx) = futures::channel::mpsc::channel::<AgentEvent>(128);
+        futures::executor::block_on(forward_stream_output(
+            stream_of(vec![chunk.clone()]),
+            Some(tx),
+            &m,
+            false,
+        ))
+        .expect("应成功");
+        assert!(
+            rx.try_recv().is_err(),
+            "默认应丢弃子代理流式文本"
+        );
+
+        let (tx, mut rx) = futures::channel::mpsc::channel::<AgentEvent>(128);
+        futures::executor::block_on(forward_stream_output(
+            stream_of(vec![chunk]),
+            Some(tx),
+            &m,
+            true,
+        ))
+        .expect("应成功");
+        assert!(
+            rx.try_recv().is_ok(),
+            "开启后应透出子代理流式文本"
+        );
+    }
+
+    /// 子代理 Error 事件 → 中止并返回 Err
+    #[test]
+    fn forward_error_aborts_with_err() {
+        let (tx, _rx) = futures::channel::mpsc::channel::<AgentEvent>(128);
+        let mut err = ev(AgentEventKind::Error);
+        err.error = Some("boom".to_string());
+
+        let res = futures::executor::block_on(forward_stream_output(
+            stream_of(vec![err]),
+            Some(tx),
+            &mark(),
+            false,
+        ));
+        let msg = res.expect_err("应以 Err 中止").to_string();
+        assert!(msg.contains("boom"), "实际错误: {msg}");
+    }
+
+    /// 根流已断(rx drop)不 panic, output 照常收集
+    #[test]
+    fn forward_tx_disconnected_still_collects_output() {
+        let (tx, rx) = futures::channel::mpsc::channel::<AgentEvent>(128);
+        drop(rx);
+        let mut done = ev(AgentEventKind::StepComplete);
+        done.output = Some("still-collected".to_string());
+
+        let out = futures::executor::block_on(forward_stream_output(
+            stream_of(vec![done]),
+            Some(tx),
+            &mark(),
+            false,
+        ))
+        .expect("tx 断开不应影响收集");
+        assert_eq!(out, "still-collected");
+    }
+
+    /// event_tx 为 None 时退化为纯黑盒收集
+    #[test]
+    fn forward_without_tx_degrades_to_blackbox() {
+        let mut done = ev(AgentEventKind::StepComplete);
+        done.output = Some("bb".to_string());
+
+        let out = futures::executor::block_on(forward_stream_output(
+            stream_of(vec![done]),
+            None,
+            &mark(),
+            false,
+        ))
+        .expect("应成功");
+        assert_eq!(out, "bb");
     }
 }

@@ -1,0 +1,86 @@
+# ============================================================================
+# Sub-Agent Dispatch Demo：父 agent(orchestrator) 运行时自主指派子 agent(researcher)
+# 对应设计文档 .trae/documents/sub-agent-dispatch-design.md
+# 演示 3 个调度工具:
+#   - researcher          单派发(工具名 = 子 agent 名,参数 {task})
+#   - batchDispatchSubAgents  批量派发(参数 {tasks:[{id,agent,task,dependsOn?}]},按依赖分层并行)
+#   - dynamicPlanDispatch     动态计划(参数 {goal},先规划后执行)
+# ============================================================================
+config:
+  app-name: subAgentDemo
+  agent:
+    agent-id: subAgentDemo
+    agent-name: Sub Agent Demo
+    agent-desc: 子 agent 调度演示:编排者把子任务指派给检索专家执行
+  module:
+    ai-api:
+      base-url: https://llm-rixi3zb4pqino6vr.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+      api-key: ${AISSH_SUB_LLM_API_KEY}
+      completions-path: /chat/completions
+      embeddings-path: /embeddings
+    chat-model:
+      model: qwen3.7-flash
+      # demo 不挂外部工具,聚焦调度能力本身
+      tool-mcp-list: []
+      tool-skills-list: []
+    agents:
+      - name: researcher
+        description: 资料检索专家:围绕给定主题检索、整理并输出结构化资料摘要
+        instruction: |
+          你是一个资料检索专家(researcher)。父 agent 会把检索子任务指派给你,
+          请围绕给定主题,基于自身知识整理出一份结构清晰的资料摘要:
+
+          1. 先列出与主题相关的核心要点(3-7 条,每条一句话)
+          2. 再给出关键细节补充(数据/背景/注意事项,如有)
+          3. 最后给出简短的结论
+
+          要求:输出为 Markdown 文本,聚焦事实与信息本身,不要向用户反问,
+          你的完整输出将作为任务结果返回给父 agent 汇总。
+      - name: orchestrator
+        description: 任务编排者:把复杂目标拆解为子任务,指派给 researcher 执行并汇总结果
+        instruction: |
+          你是一个任务编排者(orchestrator),负责把用户的复杂目标拆解为子任务,
+          指派给子 agent 执行,并汇总各子任务结果给出最终答复。
+
+          ## 可用工具
+
+          1. researcher:单派发。把一个明确的检索子任务交给 researcher,适合单个子任务。
+          2. batchDispatchSubAgents:批量派发。一次性给出任务列表
+             (tasks: [{id, agent, task, dependsOn?}]),无依赖的任务并行执行,
+             有依赖的等上游完成后执行,最后汇总全部结果。适合可拆分为多个子任务的目标。
+          3. dynamicPlanDispatch:动态计划派发。给出一个目标(goal),系统先由规划器
+             拆解为子任务计划,校验通过后按依赖分层并行执行。适合目标明确但拆解方式
+            需要由系统决定的场景。
+
+          ## 工作流程
+
+          1. 分析用户目标,判断复杂度:
+             - 单一子任务 → 直接调用 researcher
+             - 多子任务且依赖关系明确 → 调用 batchDispatchSubAgents
+             - 目标明确但拆解方式不确定 → 调用 dynamicPlanDispatch
+          2. 等待子任务执行完毕,拿到各任务结果
+          3. 把各子任务结果整合为一份连贯、完整的最终答复,不要简单堆砌
+
+          ## 注意事项
+
+          - 每个子任务的 task 描述必须自包含(子 agent 看不到完整对话上下文)
+          - 依赖上游结果的任务,在 task 描述中说明需要基于上游输出做什么
+          - 汇总时保留各子任务的关键信息,消除重复,结构化呈现
+    # 事件通道(module 级,本 yml 内所有 agent 共享)
+    sinks: [logging, recording]
+
+    runner:
+      agent-name: orchestrator
+      plugin-name-list: []
+
+    # ========================================================================
+    # 子代理调度配置:父 agent 挂载调度工具(单派发/批量/动态计划)
+    # orchestrator 的子代理 = researcher
+    # ========================================================================
+    sub-agents:
+      - agent: orchestrator
+        sub-agents:
+          - researcher
+        # 子代理事件透出(可选,默认 true/false):
+        # forward-events: true        # 总开关; false 时退化为黑盒收集(旧行为)
+        # forward-stream-chunks: false # 是否透出子代理流式文本(默认 false 降噪)

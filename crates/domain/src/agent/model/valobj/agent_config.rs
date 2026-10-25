@@ -108,6 +108,20 @@ pub struct SubAgentConfig {
     pub sub_agents: Vec<String>,
     /// 可选：覆盖单派发工具的默认描述（默认取子 agent 的 description）
     pub description: Option<String>,
+    /// 子代理事件透出总开关（默认 true; false 时退化为黑盒收集, 即旧行为）
+    #[serde(default = "default_forward_events")]
+    pub forward_events: bool,
+    /// 是否透出子代理流式文本（默认 false 降噪）
+    #[serde(default = "default_forward_stream_chunks")]
+    pub forward_stream_chunks: bool,
+}
+
+fn default_forward_events() -> bool {
+    true
+}
+
+fn default_forward_stream_chunks() -> bool {
+    false
 }
 
 #[derive(Debug, Clone, Deserialize)]

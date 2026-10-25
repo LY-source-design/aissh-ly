@@ -47,9 +47,9 @@ use crate::agent::service::armory::matter::skills::{
 };
 use crate::agent::service::armory::matter::sub_agent::plan::PlannerAgentBuilder;
 use crate::agent::service::armory::matter::sub_agent::{
-    BATCH_DISPATCH_TOOL_NAME, DYNAMIC_PLAN_TOOL_NAME, SubAgentDispatchService,
-    build_batch_sub_agent_dispatch_tool, build_dynamic_plan_dispatch_tool,
-    build_sub_agent_dispatch_tool,
+    BATCH_DISPATCH_TOOL_NAME, DYNAMIC_PLAN_TOOL_NAME, ForwardEventsConfig,
+    SubAgentDispatchService, build_batch_sub_agent_dispatch_tool,
+    build_dynamic_plan_dispatch_tool, build_sub_agent_dispatch_tool,
 };
 use crate::agent::service::armory::runner::{AgentEntry, AgentRunner};
 use crate::framework::chain_of_responsibility::{
@@ -440,6 +440,12 @@ fn mount_dispatch_tools(
 
     let mut extra_tools: Vec<DynamicTool> = Vec::new();
 
+    // 事件透出配置(yml sub-agents 条目: forward-events / forward-stream-chunks)
+    let forward = ForwardEventsConfig {
+        enabled: cfg.forward_events,
+        stream_chunks: cfg.forward_stream_chunks,
+    };
+
     // 1. 单派发工具 × N(名 = 子 agent 名)
     for (name, runner) in &resolved {
         let desc = cfg
@@ -456,6 +462,7 @@ fn mount_dispatch_tools(
             name.clone(),
             desc,
             runner.clone(),
+            forward,
         ));
     }
 
@@ -467,6 +474,7 @@ fn mount_dispatch_tools(
         Arc::clone(service),
         agent_id,
         allowed.clone(),
+        forward,
     ));
 
     // 3. 动态计划派发工具(PlanAgent: 无工具,instruction 内含可用 agent 清单 + JSON schema)
@@ -495,6 +503,7 @@ fn mount_dispatch_tools(
         agent_id,
         allowed,
         plan_agent,
+        forward,
     ));
 
     // 4. 重建父 agent(带调度工具)并替换 agent_group + catalog 条目

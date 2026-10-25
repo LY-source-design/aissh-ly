@@ -8,7 +8,9 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use domain::agent::service::armory::event::{AgentEvent, AgentEventKind, AgentEventSink, EventSequence};
+use domain::agent::service::armory::event::{
+    AgentEvent, AgentEventKind, AgentEventSink, AgentKind, EventSequence,
+};
 use domain::agent::service::armory::runner::{AgentEventStream, AgentRunner};
 use domain::agent::service::context::{
     ContextMessage, ContextService, MemoryMessage, MileStoneEntry, MileStoneTracker,
@@ -53,9 +55,17 @@ const REASONING_PREFIXES: [&str; 2] = ["[reasoning]", "[reasoning-delta]"];
 /// - 其余（StepStart / StepComplete / CompletionCall / Workflow*）→ 不产生历史行
 ///   （StepComplete.output 恒等于本轮 StreamChunk 文本拼接，落库即重复）
 ///
+/// 子代理透出事件（`agent_kind = Sub`，D5）不并入根 agent 本轮历史：
+/// 根历史中子代理的贡献由派发工具的 ToolResult（聚合报告）代表，与现状语义一致。
+/// `SubAgentStart/SubAgentComplete`（agent_kind=Root）落入 `_ => {}`，本就不产历史行。
+///
 /// ToolResult 的结果文本在 `ev.content` 上（由 agent_decorator 写入），
 /// 兼容 `ev.output` 字段以备未来扩展。
 pub fn merge_event_into_turn(turn: &mut Vec<HistoryMessage>, ev: &AgentEvent) {
+    // 子代理事件不并入根 agent 本轮历史(D5)
+    if ev.agent_kind == AgentKind::Sub {
+        return;
+    }
     match ev.kind {
         AgentEventKind::StreamChunk => {
             let Some(text) = ev.content.as_deref().filter(|s| !s.is_empty()) else {
@@ -120,6 +130,61 @@ mod tests {
         let mut e = AgentEvent::new(kind, "test", "u", "s", 0);
         e.content = content.map(String::from);
         e
+    }
+
+    /// 子代理透出事件(经派发工具 enrich: agent_kind=Sub + dispatch_id)
+    fn sub_ev(kind: AgentEventKind, content: Option<&str>) -> AgentEvent {
+        let mut e = ev(kind, content);
+        e.agent_kind = AgentKind::Sub;
+        e.dispatch_id = Some("d1".into());
+        e
+    }
+
+    /// D5: 子代理透出事件(全部可合并 kind)不并入根历史
+    #[test]
+    fn merge_skips_sub_agent_events() {
+        let mut turn = Vec::new();
+        for e in [
+            sub_ev(AgentEventKind::StepStart, None),
+            sub_ev(AgentEventKind::StreamChunk, Some("子代理正文")),
+            {
+                let mut e = sub_ev(AgentEventKind::ToolCall, None);
+                e.tool_name = Some("executeCommand".into());
+                e.tool_args = Some("{}".into());
+                e
+            },
+            {
+                let mut e = sub_ev(AgentEventKind::ToolResult, None);
+                e.tool_name = Some("executeCommand".into());
+                e.content = Some("子代理工具结果".into());
+                e
+            },
+            sub_ev(AgentEventKind::Error, Some("子代理报错")),
+        ] {
+            merge_event_into_turn(&mut turn, &e);
+        }
+        assert!(turn.is_empty(), "子代理事件不应产生任何历史行");
+    }
+
+    /// D5: 根/子事件交错时只有根事件入历史
+    #[test]
+    fn merge_mixed_root_and_sub() {
+        let mut turn = Vec::new();
+        for e in [
+            ev(AgentEventKind::StreamChunk, Some("派发前")),
+            sub_ev(AgentEventKind::StreamChunk, Some("子代理噪声")),
+            {
+                let mut e = sub_ev(AgentEventKind::ToolResult, None);
+                e.tool_name = Some("inner".into());
+                e.content = Some("子结果".into());
+                e
+            },
+            ev(AgentEventKind::StreamChunk, Some("派发后")),
+        ] {
+            merge_event_into_turn(&mut turn, &e);
+        }
+        assert_eq!(turn.len(), 1);
+        assert_eq!(turn[0].message.as_deref(), Some("派发前派发后"));
     }
 
     /// 一轮正常对话：StepStart→3×StreamChunk→ToolCall→ToolResult→CompletionCall→StepComplete

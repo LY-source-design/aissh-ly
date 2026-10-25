@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent::service::armory::event::AgentEvent;
+
 /// 方案选择请求(server → 前端)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChooseRequest {
@@ -50,3 +52,19 @@ pub struct ToolUserId(pub String);
 /// 无 SSH 终端会话的请求(如纯对话)不注入,取不到时为 None。
 #[derive(Debug, Clone)]
 pub struct ToolTerminalSessionId(pub String);
+
+/// rig `ToolContext` 中携带的根事件流发送端(键类型,克隆)
+///
+/// 子代理派发工具经 ToolContext 读取,把 enrich 后的子 agent 事件
+/// 转发进根 agent 事件流 —— 复用单一有序通道,seq 分配/sink 下沉/
+/// SSE 出口由既有链路(SinkService.attach → 控制器)自动完成。
+/// 由 EventAgent 在 spawn_event_stream 创建 (tx, rx) 时注入。
+#[derive(Debug, Clone)]
+pub struct ToolEventTx(pub futures::channel::mpsc::Sender<AgentEvent>);
+
+/// rig `ToolContext` 中携带的当前(父) agent 名称(键类型)
+///
+/// 派发工具将其写入子代理事件的 parent_agent_name 字段,供客户端
+/// 按父子关系归组渲染;由 EventAgent 在 spawn_event_stream 注入自身 agent 名。
+#[derive(Debug, Clone)]
+pub struct ToolParentAgentName(pub String);

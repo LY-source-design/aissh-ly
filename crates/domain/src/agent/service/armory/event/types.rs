@@ -27,6 +27,20 @@ pub enum AgentEventKind {
     CompletionCall,
     /// 执行出错
     Error,
+    /// 一次子代理派发开始(携带任务清单)
+    SubAgentStart,
+    /// 一次子代理派发全部结束(携带汇总)
+    SubAgentComplete,
+}
+
+/// 事件归属层级 — 决定 SSE 路由 / 历史合并 / 客户端渲染
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKind {
+    /// 根 agent 自身事件(默认)
+    Root,
+    /// 子代理事件(经派发工具转发进根事件流)
+    Sub,
 }
 
 /// Agent 执行事件
@@ -58,6 +72,16 @@ pub struct AgentEvent {
     // ---- CompletionCall ----
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+
+    // ---- 子代理透出(全 optional; 缺省即旧行为) ----
+    /// 归属层级; AgentEvent::new() 默认 Root, 存量构造点零改动
+    pub agent_kind: AgentKind,
+    /// 派发批次 id(派发工具生成); 根 agent 自身事件为 None
+    pub dispatch_id: Option<String>,
+    /// 父 agent 名(子代理事件; 嵌套时为直接父级)
+    pub parent_agent_name: Option<String>,
+    /// 批量/计划内的子任务 id; 单派发为 None
+    pub task_id: Option<String>,
 }
 
 impl AgentEvent {
@@ -88,6 +112,10 @@ impl AgentEvent {
             tool_args: None,
             input_tokens: None,
             output_tokens: None,
+            agent_kind: AgentKind::Root,
+            dispatch_id: None,
+            parent_agent_name: None,
+            task_id: None,
         }
     }
 }

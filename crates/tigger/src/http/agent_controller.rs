@@ -27,7 +27,7 @@ use axum::{
     Json, Router,
 };
 use agent_runtime::{AIAgentReActService, ReActRequest};
-use domain::agent::{AgentEvent, AgentEventKind, AgentRegistry, ArmoryFactory, WaiterService};
+use domain::agent::{AgentEvent, AgentEventKind, AgentKind, AgentRegistry, ArmoryFactory, WaiterService};
 use domain::ssh::{SshConnectionService, SshFileService, SshTerminalService};
 use futures::StreamExt;
 
@@ -197,8 +197,18 @@ async fn chat_stream(
                 if ev.session_id != sid {
                     return None;
                 }
+                // 子代理事件一律 sink 全量透传:
+                //  - 子代理 StepComplete 若走原路由会变 "done", 客户端以 final_output
+                //    覆盖正文并误标完成;
+                //  - 子代理 StreamChunk 走 "token" 会污染正文;
+                //  - 子代理 Error 不应中断根流(派发工具的失败 JSON 已向模型报告)。
+                // 根 agent 事件维持现有路由(不动)。
+                let (event_name, data) = if ev.agent_kind == AgentKind::Sub {
+                    let json = serde_json::to_string(&ev).unwrap_or_else(|e| format!(r#"{{"kind":"error","msg":"{}"}}"#, e));
+                    ("sink", json)
+                } else {
                 // 根据 kind 决定 SSE event name
-                let (event_name, data) = match &ev.kind {
+                match &ev.kind {
                     AgentEventKind::StreamChunk => {
                         let json = serde_json::json!({
                             "agent_name": ev.agent_name,
@@ -226,6 +236,7 @@ async fn chat_stream(
                         let json = serde_json::to_string(&ev).unwrap_or_else(|e| format!(r#"{{"kind":"error","msg":"{}"}}"#, e));
                         ("sink", json)
                     }
+                }
                 };
                 Some(Ok::<_, std::convert::Infallible>(
                     Event::default().event(event_name).data(data),

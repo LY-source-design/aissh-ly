@@ -23,7 +23,9 @@ use crate::agent::service::armory::runner::{
     AgentEventStream, AgentRunner as DomainAgentRunner, collect_stream_output,
 };
 use crate::agent::service::context::ContextMessage;
-use crate::agent::service::interaction::{ToolSessionId, ToolTerminalSessionId, ToolUserId};
+use crate::agent::service::interaction::{
+    ToolEventTx, ToolParentAgentName, ToolSessionId, ToolTerminalSessionId, ToolUserId,
+};
 
 pub struct EventAgent {
     agent: Arc<rig::agent::Agent>,
@@ -207,12 +209,17 @@ impl EventAgent {
             // 注入用户标识:子代理调度工具经 ToolContext 读取,保证子 agent 事件 user_id 归属正确
             // 注入终端会话标识:子代理调度工具经 ToolContext 读取,透传给子 agent,
             // 使子 agent 的 executeCommand 能拿到真实 terminalSessionId
+            // 注入事件发送端:子代理派发工具经 ToolContext 读取,把 enrich 后的子 agent
+            // 事件转发进本 agent 事件流(嵌套派发时即子 agent 自身的流)
+            // 注入父 agent 名:派发工具写入子代理事件的 parent_agent_name,供客户端归组渲染
             let mut tool_ctx = rig::tool::ToolContext::new();
             tool_ctx.insert(ToolSessionId(session_id.clone()));
             tool_ctx.insert(ToolUserId(user_id.clone()));
             if let Some(ref tid) = terminal_session_id {
                 tool_ctx.insert(ToolTerminalSessionId(tid.clone()));
             }
+            tool_ctx.insert(ToolEventTx(tx.clone()));
+            tool_ctx.insert(ToolParentAgentName(name.clone()));
             // 非空 rig_history 经 .history() 注入,绕过 rig 原生记忆;空则走默认
             let runner = agent.runner(full_message);
             let runner = if rig_history.is_empty() {
