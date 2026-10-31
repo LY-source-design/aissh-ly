@@ -20,7 +20,8 @@
 // Skills 技能来源:module 级 tool-skills-list(yml 读取),
 // 经 DefaultToolSkillsCreateService 同步加载(本地文件 IO,无需 async 预装配),
 // 经 build_skill_tools 转为 rig DynamicTool,dynamic_tools 挂载。
-// agent 级覆盖:agents[].tool-skills-list 非空时,该 agent = module 级共享 + agent 自有。
+// agent 级覆盖(父子隔离):agents[].tool-skills-list 非空时,该 agent 仅挂自有目录
+// (不叠加 module 级全局技能),按文件夹区分父子 —— 各 agent 指向各自的技能目录。
 // Skills 依旧绑定客户端:装配期一次性挂入 rig Agent 的 ToolServer,随 agent 注册表走,运行期不可变。
 //
 // 子代理调度(Sub-Agent Dispatch):Phase 1 构建全部 agent 并注册进
@@ -118,7 +119,8 @@ impl MultiThreadStrategyRouter<ArmoryCommandEntity, ArmoryDynamicContext, AiAgen
         );
 
         // Skills 装配：yml tool-skills-list → 同步加载(本地文件 IO) → rig DynamicTool
-        // module 级为共享默认;agent 级 tool-skills-list 非空时按 agent 覆盖(见 resolve_agent_tools)
+        // module 级为全局共享默认;agent 级 tool-skills-list 非空时按 agent 隔离覆盖
+        // (仅自有目录,不叠加,见 resolve_agent_tools)
         let skills_service = DefaultToolSkillsCreateService::new(ctx.skill_loader_config.clone());
         let skills = Arc::new(skills_service.build_skills(
             &cmd.config.module.chat_model.tool_skills_list,
@@ -149,7 +151,8 @@ impl MultiThreadStrategyRouter<ArmoryCommandEntity, ArmoryDynamicContext, AiAgen
         for agent_cfg in agents_config {
             tracing::info!("开始装配 Agent: {}", agent_cfg.name);
 
-            // 按 agent 解析工具集:agent 级 tool-mcp-list/tool-skills-list 非空则覆盖,否则共享 module 级
+            // 按 agent 解析工具集:MCP/local 为增量叠加(module+自有);
+            // skills 为覆盖隔离(非空则仅自有,否则共享 module 级)
             let (agent_mcp, agent_local, agent_skills) = resolve_agent_tools(
                 agent_cfg,
                 &mcp_bundles,
@@ -319,12 +322,13 @@ impl MultiThreadStrategyRouter<ArmoryCommandEntity, ArmoryDynamicContext, AiAgen
 
 /// 按 agent 解析工具集(Phase 1 / Phase 2 共用)
 ///
-/// 增量语义:
-/// - MCP:agent 级 tool-mcp-list 装配结果按 agent 名查 agent_mcp_tools,
+/// - MCP:增量语义 — agent 级 tool-mcp-list 装配结果按 agent 名查 agent_mcp_tools,
 ///   命中 = module 级共享 + agent 自有;未命中 = module 级共享;
 /// - local:同理查 agent_local_tools;
-/// - skills:agent 级 tool-skills-list 非空时,在 module 级 skill_tools 基础上
-///   追加 agent 自有 Skills;为空时共享 module 级。
+/// - skills:覆盖语义(父子隔离) — agent 级 tool-skills-list 非空时仅挂载本列表目录
+///   (不叠加 module 级);为空时共享 module 级。
+///   目录约定: agent/skills/{app-name}/common 为全局(module 级指向此处),
+///   {app-name}/{agent-name} 为该 agent 隔离技能;agent 需保留全局技能时在自身列表里显式列出 common。
 fn resolve_agent_tools<'a>(
     agent_cfg: &Agent,
     mcp_bundles: &'a [McpToolBundle],
@@ -345,15 +349,16 @@ fn resolve_agent_tools<'a>(
     let agent_skills: Cow<'a, [DynamicTool]> = if agent_cfg.tool_skills_list.is_empty() {
         Cow::Borrowed(skill_tools)
     } else {
+        // 覆盖语义(父子隔离):非空 → 仅挂本列表内目录,不叠加 module 级全局技能;
+        // 目录约定: agent/skills/{app-name}/common 为全局,{app-name}/{agent-name} 为该 agent 隔离。
+        // 需要全局技能仍可见时,agent 级列表里显式同时列出 common 与自身目录。
         tracing::info!(
-            "agent '{}' 配置了独立 tool-skills-list,按 agent 增量加载 Skills",
+            "agent '{}' 配置了独立 tool-skills-list,Skills 按 agent 隔离(仅自有,不叠加 module 级)",
             agent_cfg.name
         );
-        let mut skills = skill_tools.to_vec();
-        skills.extend(build_skill_tools(Arc::new(
+        Cow::Owned(build_skill_tools(Arc::new(
             skills_service.build_skills(&agent_cfg.tool_skills_list),
-        )));
-        Cow::Owned(skills)
+        )))
     };
     (agent_mcp, agent_local, agent_skills)
 }
@@ -363,7 +368,7 @@ fn resolve_agent_tools<'a>(
 /// extra_dynamic_tools 为空时行为与抽取前完全一致;非空时与 skills/local
 /// 合并后统一走 dynamic_tools 通道(路径 A/B 均适用)。
 fn build_rig_agent(
-    openai_client: &openai::Client,
+    openai_client: &openai::CompletionsClient,
     model_name: &str,
     agent_cfg: &Agent,
     mcp_bundles: &[McpToolBundle],
@@ -420,7 +425,7 @@ fn mount_dispatch_tools(
     parent_cfg: &Agent,
     service: &Arc<SubAgentDispatchService>,
     agent_id: &str,
-    openai_client: &openai::Client,
+    openai_client: &openai::CompletionsClient,
     model_name: &str,
     mcp_bundles: &[McpToolBundle],
     skill_tools: &[DynamicTool],
@@ -536,3 +541,140 @@ fn mount_dispatch_tools(
 }
 
 impl_strategy_handler_for_multi_thread_router!(AgentNode, ArmoryCommandEntity, ArmoryDynamicContext, AiAgentRegisterVO);
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+    use crate::agent::model::valobj::agent_config::ToolSkills;
+    use crate::agent::service::armory::matter::skills::SkillLoaderConfig;
+
+    fn agent_cfg(name: &str, tool_skills_list: Vec<ToolSkills>) -> Agent {
+        Agent {
+            name: name.to_string(),
+            instruction: "test".to_string(),
+            description: "test".to_string(),
+            output_key: None,
+            tool_mcp_list: Vec::new(),
+            tool_skills_list,
+        }
+    }
+
+    fn skills_config(r#type: &str, path: &str) -> ToolSkills {
+        ToolSkills {
+            r#type: r#type.to_string(),
+            path: path.to_string(),
+        }
+    }
+
+    /// 在临时目录下构造一个含 SKILL.md 的技能目录
+    fn make_skill_dir(root: &Path, dir_name: &str, name: &str) {
+        let skill_dir = root.join(dir_name);
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {name} 技能描述\n---\n\n# 正文\n"),
+        )
+        .unwrap();
+    }
+
+    fn tempdir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join("aissh_agent_node_tests")
+            .join(name);
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// module 级全局技能 + agent 级空列表 → 共享 module 级(全局默认,兼容旧配置)
+    #[test]
+    fn agent_empty_skills_list_shares_module_level() {
+        let module_root = tempdir("module_shared");
+        make_skill_dir(&module_root, "global-skill", "global-skill");
+        let service =
+            DefaultToolSkillsCreateService::new(SkillLoaderConfig::new(module_root.clone()));
+        let module_skills = build_skill_tools(Arc::new(service.build_skills(&[skills_config(
+            "directory",
+            module_root.to_str().unwrap(),
+        )])));
+
+        let cfg = agent_cfg("shared-agent", Vec::new());
+        let empty_mcp: HashMap<String, Vec<McpToolBundle>> = HashMap::new();
+        let empty_local: HashMap<String, Vec<DynamicTool>> = HashMap::new();
+        let (_, _, agent_skills) = resolve_agent_tools(
+            &cfg,
+            &[],
+            &empty_mcp,
+            &[],
+            &empty_local,
+            &module_skills,
+            &service,
+        );
+
+        assert!(
+            matches!(&agent_skills, Cow::Borrowed(_)),
+            "空列表应共享 module 级 skill_tools"
+        );
+        assert_eq!(agent_skills.len(), 1);
+        assert!(agent_skills[0]
+            .definition()
+            .description
+            .contains("global-skill"));
+
+        std::fs::remove_dir_all(&module_root).ok();
+    }
+
+    /// 父子隔离:module 级有全局技能 + agent 级配自有目录 → 仅挂自有,不叠加 module 级
+    #[test]
+    fn agent_own_skills_list_isolates_from_module_level() {
+        let module_root = tempdir("module_isolated");
+        make_skill_dir(&module_root, "global-skill", "global-skill");
+        let agent_root = tempdir("agent_isolated");
+        make_skill_dir(&agent_root, "child-only-skill", "child-only-skill");
+
+        let service =
+            DefaultToolSkillsCreateService::new(SkillLoaderConfig::new(module_root.clone()));
+        let module_skills = build_skill_tools(Arc::new(service.build_skills(&[skills_config(
+            "directory",
+            module_root.to_str().unwrap(),
+        )])));
+
+        let cfg = agent_cfg(
+            "child-agent",
+            vec![skills_config("directory", agent_root.to_str().unwrap())],
+        );
+        let empty_mcp: HashMap<String, Vec<McpToolBundle>> = HashMap::new();
+        let empty_local: HashMap<String, Vec<DynamicTool>> = HashMap::new();
+        let (_, _, agent_skills) = resolve_agent_tools(
+            &cfg,
+            &[],
+            &empty_mcp,
+            &[],
+            &empty_local,
+            &module_skills,
+            &service,
+        );
+
+        assert_eq!(
+            agent_skills.len(),
+            1,
+            "覆盖语义应只挂 1 个 Skill 工具(不叠加 module 级)"
+        );
+        let def = agent_skills[0].definition();
+        assert!(
+            def.description.contains("child-only-skill"),
+            "应仅包含 agent 自有技能: {}",
+            def.description
+        );
+        assert!(
+            !def.description.contains("global-skill"),
+            "隔离后不应再包含 module 级全局技能: {}",
+            def.description
+        );
+
+        std::fs::remove_dir_all(&module_root).ok();
+        std::fs::remove_dir_all(&agent_root).ok();
+    }
+}

@@ -7,6 +7,11 @@
 #     └─ sshChangeAgent(变更执行,装配 sshExecute)
 # 工具:
 #   module 共享层: qianfan-web-search(SSE MCP,三 agent 均可用)
+#   Skills 技能书:   目录约定 agent/skills/{app-name}/common(全局) + {app-name}/{agent-name}(隔离)
+#                   - module 级: agent/skills/sshAgent/common(5 个只读诊断技能,三 agent 共享)
+#                   - agent 级:  sshChangeAgent 显式列出 common + 自身目录(2 个变更类技能)
+#                   - 合计 7 个技能:ssh-diagnosis / linux-health-check / service-troubleshooting /
+#                     log-analysis / network-diagnosis / disk-cleanup / change-safety-checklist
 #   agent 自有层:   sshExecute(local MCP,仅两个子 agent 装配,增量叠加)
 # 调度工具(由 module.sub-agents 挂载到 sshOperator):
 #   - sshDiagnosisAgent / sshChangeAgent  单派发,参数 {task}
@@ -21,12 +26,14 @@ config:
     agent-desc: SSH 智能运维助手，编排诊断与变更子智能体在远程服务器上执行操作
   module:
     ai-api:
-      base-url: https://api.stepfun.com/step_plan/v1
-      api-key: ${AISSH_SKILLS_LLM_API_KEY}
+#      base-url: https://api.stepfun.com/step_plan/v1
+#      api-key: ${AISSH_SKILLS_LLM_API_KEY}
+      base-url: http://124.220.160.187:3000/v1
+      api-key: ${AISSH_MAIN_LLM_API_KEY}
       completions-path: /chat/completions
       embeddings-path: /embeddings
     chat-model:
-      model: step-5-preview
+      model: agnes-3.0-flash
       # module 共享层:本 yml 内所有 agent 默认可用(增量语义)
       tool-mcp-list:
         - sse:
@@ -35,7 +42,12 @@ config:
             request-timeout: 15000
             headers:
               Authorization: "Bearer ${AISSH_QIANFAN_MCP_TOKEN}"
-      tool-skills-list: []
+      # Skills 技能书(module 全局层):agent/skills/{app-name}/common = 全局,本 yml 内所有 agent 默认可用
+      # resource 路径基于 ArmoryFactory 注入的 SkillLoaderConfig.resource_base 解析
+      # 渐进披露:Skill 工具描述列技能清单,模型按需激活获取全文
+      tool-skills-list:
+        - type: resource
+          path: agent/skills/sshAgent/common
     agents:
       - name: sshDiagnosisAgent
         description: SSH 故障诊断子智能体，负责收集证据、定位原因并给出修复建议
@@ -59,6 +71,13 @@ config:
         tool-mcp-list:
           - local:
               name: sshExecute
+        # agent 级 Skills(覆盖语义):显式列出 common(全局技能保持可见) + 自身隔离目录
+        # agent 级非空即不继承 module 级,故 common 需在此重复声明
+        tool-skills-list:
+          - type: resource
+            path: agent/skills/sshAgent/common
+          - type: resource
+            path: agent/skills/sshAgent/sshChangeAgent
         instruction: |
           你是 SSH 变更执行子智能体。只执行父智能体已经明确派发的变更任务。
 

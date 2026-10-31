@@ -40,30 +40,162 @@ pub struct HistoryMessage {
     pub message: Option<String>,
     /// 工具调用信息：ToolCall 提供 tool_name+tool_args，ToolResult 提供 tool_name+tool_result
     pub tool_info: Option<ToolInfo>,
+    /// provider 返回的 assistant message id（CompletionCall 回填；非 assistant 行恒为 None）
+    pub message_id: Option<String>,
 }
 
-/// 思考片段前缀（由 agent_decorator::convert_stream_item 固定包装生成）
-const REASONING_PREFIXES: [&str; 2] = ["[reasoning]", "[reasoning-delta]"];
+/// 思考态起始标记（由 agent_decorator::convert_stream_item 固定包装生成，
+/// 与前端 routeTokenContent 的标记协议一致）
+const REASONING_DELTA_MARK: &str = "[reasoning-delta]";
+/// 思考摘要标记（长变体，扫描时优先于裸 `[reasoning]` 前缀匹配）
+const REASONING_SUMMARY_MARK: &str = "[reasoning]Summary(\"";
+/// 裸思考标记（旧包装格式，标记后至文本结束均为思考内容）
+const REASONING_MARK: &str = "[reasoning]";
+
+/// 思考段在文本中的命中位置与种类
+enum ReasoningMark {
+    /// `[reasoning]Summary("...")`：携带摘要并切回可见态（含标记整体长度）
+    Summary(usize),
+    /// `[reasoning-delta]` / 裸 `[reasoning]`：标记后切思考态（含标记整体长度）
+    Reasoning(usize),
+}
+
+/// 查找文本中最早的思考标记（同位置时 Summary 长变体优先）
+fn earliest_reasoning_mark(text: &str) -> Option<(usize, ReasoningMark)> {
+    let delta = text.find(REASONING_DELTA_MARK).map(|i| (i, ReasoningMark::Reasoning(i + REASONING_DELTA_MARK.len())));
+    let summary = text.find(REASONING_SUMMARY_MARK).map(|i| (i, ReasoningMark::Summary(i + REASONING_SUMMARY_MARK.len())));
+    let bare = text.find(REASONING_MARK).map(|i| (i, ReasoningMark::Reasoning(i + REASONING_MARK.len())));
+    [delta, summary, bare]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(i, _)| *i)
+}
+
+/// 剥离文本中的思考段，仅保留可见输出（模型口径清洗）。
+///
+/// 与前端 `routeTokenContent` 状态机同语义：
+/// - 可见态遇 `[reasoning-delta]` / 裸 `[reasoning]` → 标记及其后内容均为思考，丢弃至文本结束；
+/// - 可见态遇 `[reasoning]Summary("...")` → 摘要标记整体丢弃，其后恢复可见态；
+/// - 思考态中仅 `[reasoning]Summary("...")` 能切回可见态，其余内容全部丢弃。
+///
+/// 用于：
+/// 1. `merge_event_into_turn`：StreamChunk 入库前剥离（混合 chunk 的思考段不再漏过）；
+/// 2. `mem_to_ctx`：模型上下文加载时兜底清洗（覆盖存量 DB 行中残留的思考标记）。
+pub fn strip_reasoning_segments(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    let mut in_reasoning = false;
+    loop {
+        if in_reasoning {
+            // 思考态：仅 Summary 标记能切回可见态；未闭合 / 无标记则思考持续到文本结束
+            let Some(idx) = rest.find(REASONING_SUMMARY_MARK) else {
+                return out;
+            };
+            let after = &rest[idx + REASONING_SUMMARY_MARK.len()..];
+            match after.find("\")") {
+                Some(close) => {
+                    rest = &after[close + 2..];
+                    in_reasoning = false;
+                }
+                None => return out,
+            }
+        } else {
+            // 可见态：找最早的思考起始标记
+            let Some((idx, mark)) = earliest_reasoning_mark(rest) else {
+                out.push_str(rest);
+                return out;
+            };
+            out.push_str(&rest[..idx]);
+            match mark {
+                // Summary 长变体只剥离标记本体，保持可见态继续扫描
+                ReasoningMark::Summary(end) => {
+                    let after = &rest[end..];
+                    match after.find("\")") {
+                        Some(close) => rest = &after[close + 2..],
+                        None => return out,
+                    }
+                }
+                // delta / 裸 [reasoning]：切思考态，标记后内容整体丢弃
+                ReasoningMark::Reasoning(start) => {
+                    rest = &rest[start..];
+                    in_reasoning = true;
+                }
+            }
+        }
+    }
+}
+
+/// 展示用 trace 行角色（子代理透出事件的历史回放载体）
+///
+/// 该 role 的行只服务于客户端历史渲染，不进入模型上下文：
+/// - `load_recent_messages`（模型历史）按 `role <> 'trace'` 过滤；
+/// - 里程碑检测跳过该行；
+/// - 行内容为单条 `AgentEvent` 的 JSON（与 SSE `sink` 负载同构，前端可直接复用消费逻辑）。
+pub const TRACE_ROLE: &str = "trace";
+
+/// 需要落 trace 行的子代理事件种类（流式文本不落，保持降噪）。
+///
+/// `CompletionCall` 也落 trace：前端历史回放据此累加 token 用量行，
+/// 与实时流 completion_call sink 的渲染保持一致。
+fn is_trace_kind(kind: AgentEventKind) -> bool {
+    matches!(
+        kind,
+        AgentEventKind::StepStart
+            | AgentEventKind::ToolCall
+            | AgentEventKind::ToolResult
+            | AgentEventKind::StepComplete
+            | AgentEventKind::CompletionCall
+            | AgentEventKind::Error
+    )
+}
+
+/// 追加一条展示 trace 行（序列化失败则静默跳过）
+fn push_trace(turn: &mut Vec<HistoryMessage>, ev: &AgentEvent) {
+    if let Ok(json) = serde_json::to_string(ev) {
+        turn.push(HistoryMessage {
+            role: TRACE_ROLE.into(),
+            message: Some(json),
+            tool_info: None,
+            message_id: None,
+        });
+    }
+}
 
 /// 把一个 AgentEvent 按语义合并进本轮消息数组（聚合语义）。
 ///
 /// - `StreamChunk` → 正文文本追加到末尾 assistant 纯文本行；无则新建
-///                   （一轮回答只落 1 行；带 reasoning 前缀的思考片段直接丢弃）
+///                   （一轮回答只落 1 行；思考段经标记切分剥离后入库）
 /// - `ToolCall`    → 新建 assistant 行（tool_name + tool_args）
 /// - `ToolResult`  → 新建 tool 行（tool_name + tool_result）
-/// - `Error`       → 新建 assistant 行（error 文本）
-/// - 其余（StepStart / StepComplete / CompletionCall / Workflow*）→ 不产生历史行
+/// - `Error`       → 落展示 trace 行（前端回放为红色错误条，与实时流 sink 一致）
+/// - `CompletionCall` → 落展示 trace 行（前端回放累加 token 用量行），
+///                  并把 provider 返回的 message_id 回填到本调用最后一条
+///                  assistant 文本行（供回放时走结构化 assistant）
+/// - 其余（StepStart / StepComplete / Workflow*）→ 不产生历史行
 ///   （StepComplete.output 恒等于本轮 StreamChunk 文本拼接，落库即重复）
 ///
-/// 子代理透出事件（`agent_kind = Sub`，D5）不并入根 agent 本轮历史：
-/// 根历史中子代理的贡献由派发工具的 ToolResult（聚合报告）代表，与现状语义一致。
-/// `SubAgentStart/SubAgentComplete`（agent_kind=Root）落入 `_ => {}`，本就不产历史行。
+/// 子代理透出事件（`agent_kind = Sub`，D5）不并入根 agent 模型历史：
+/// 根历史中模型可见的子代理贡献仍由派发工具的 ToolResult（聚合报告）代表。
+/// 但为了客户端历史回放能还原子代理工具调用，`is_trace_kind` 内的子事件
+/// 与根级 `SubAgentStart/SubAgentComplete` 会落成 `role = trace` 的展示行
+/// （不进模型上下文，见 [`TRACE_ROLE`]）。
 ///
 /// ToolResult 的结果文本在 `ev.content` 上（由 agent_decorator 写入），
 /// 兼容 `ev.output` 字段以备未来扩展。
 pub fn merge_event_into_turn(turn: &mut Vec<HistoryMessage>, ev: &AgentEvent) {
-    // 子代理事件不并入根 agent 本轮历史(D5)
+    // 子代理事件不并入根 agent 模型历史(D5)，仅落展示 trace 行
     if ev.agent_kind == AgentKind::Sub {
+        if is_trace_kind(ev.kind) {
+            push_trace(turn, ev);
+        }
+        return;
+    }
+    // 派发生命周期事件（根级，agent_name = 派发工具名）→ 展示 trace 行
+    if matches!(
+        ev.kind,
+        AgentEventKind::SubAgentStart | AgentEventKind::SubAgentComplete
+    ) {
+        push_trace(turn, ev);
         return;
     }
     match ev.kind {
@@ -71,22 +203,30 @@ pub fn merge_event_into_turn(turn: &mut Vec<HistoryMessage>, ev: &AgentEvent) {
             let Some(text) = ev.content.as_deref().filter(|s| !s.is_empty()) else {
                 return;
             };
-            if REASONING_PREFIXES.iter().any(|p| text.starts_with(p)) {
-                return; // 思考片段不入历史
+            // 剥离思考段（标记切分而非整体前缀匹配，混合 chunk 的思考不再漏过）；
+            // 纯思考片段清洗后为空，直接不入历史
+            let visible = strip_reasoning_segments(text);
+            if visible.is_empty() {
+                return;
             }
-            let extend_last = matches!(
-                turn.last(),
-                Some(last) if last.role == "assistant" && last.tool_info.is_none()
-            );
-            if extend_last {
-                if let Some(last) = turn.last_mut() {
-                    last.message.get_or_insert_with(String::new).push_str(text);
-                }
+            let text = visible.as_str();
+            // 只看最后一条非 trace 行：trace 行是展示用的旁路数据，
+            // 不应打断根正文的聚合（否则子代理事件会把一段回复拆成多行）
+            let extend_idx = turn
+                .iter()
+                .rposition(|m| m.role != TRACE_ROLE)
+                .filter(|&i| turn[i].role == "assistant" && turn[i].tool_info.is_none());
+            if let Some(i) = extend_idx {
+                turn[i]
+                    .message
+                    .get_or_insert_with(String::new)
+                    .push_str(text);
             } else {
                 turn.push(HistoryMessage {
                     role: "assistant".into(),
                     message: Some(text.to_string()),
                     tool_info: None,
+                    message_id: None,
                 });
             }
         }
@@ -98,6 +238,7 @@ pub fn merge_event_into_turn(turn: &mut Vec<HistoryMessage>, ev: &AgentEvent) {
                 tool_args: ev.tool_args.clone(),
                 tool_result: None,
             }),
+            message_id: None,
         }),
         AgentEventKind::ToolResult => turn.push(HistoryMessage {
             role: "tool".into(),
@@ -107,14 +248,26 @@ pub fn merge_event_into_turn(turn: &mut Vec<HistoryMessage>, ev: &AgentEvent) {
                 tool_args: None,
                 tool_result: ev.output.clone().or_else(|| ev.content.clone()),
             }),
+            message_id: None,
         }),
         AgentEventKind::Error => {
-            if let Some(e) = ev.error.as_deref().filter(|s| !s.is_empty()) {
-                turn.push(HistoryMessage {
-                    role: "assistant".into(),
-                    message: Some(e.to_string()),
-                    tool_info: None,
-                });
+            // 根级错误只落展示 trace 行（前端回放为红色错误条，与实时流 sink 一致）；
+            // 不再建 assistant 文本行——错误文本作正文会与错误条重复渲染，
+            // 且模型上下文中价值有限（工具自身错误已由 ToolResult 承载）
+            push_trace(turn, ev);
+        }
+        AgentEventKind::CompletionCall => {
+            // 落展示 trace 行：前端历史回放据此累加 token 用量行（与实时流一致）
+            push_trace(turn, ev);
+            // 该次 provider 调用的 id 落到"本次调用产生的最后一条 assistant 文本行"上;
+            // 只打一次,不覆盖已有 id。同一次调用内 StreamChunk 先落文本行,
+            // CompletionCall 在其后到达,故"最后一条无 id 的 assistant 文本行"即当前调用的那一行。
+            if let Some(id) = ev.message_id.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(last) = turn.iter_mut().rev().find(|m| {
+                    m.role == "assistant" && m.tool_info.is_none() && m.message_id.is_none()
+                }) {
+                    last.message_id = Some(id.to_string());
+                }
             }
         }
         _ => {}
@@ -140,9 +293,9 @@ mod tests {
         e
     }
 
-    /// D5: 子代理透出事件(全部可合并 kind)不并入根历史
+    /// D5: 子代理事件不并入模型历史行；仅显示类事件落 trace 展示行
     #[test]
-    fn merge_skips_sub_agent_events() {
+    fn merge_sub_agent_events_become_trace_rows() {
         let mut turn = Vec::new();
         for e in [
             sub_ev(AgentEventKind::StepStart, None),
@@ -159,14 +312,41 @@ mod tests {
                 e.content = Some("子代理工具结果".into());
                 e
             },
+            {
+                let mut e = sub_ev(AgentEventKind::CompletionCall, None);
+                e.input_tokens = Some(1);
+                e
+            },
             sub_ev(AgentEventKind::Error, Some("子代理报错")),
+            sub_ev(AgentEventKind::StepComplete, Some("子代理产出")),
         ] {
             merge_event_into_turn(&mut turn, &e);
         }
-        assert!(turn.is_empty(), "子代理事件不应产生任何历史行");
+        // StepStart / ToolCall / ToolResult / Error / StepComplete / CompletionCall
+        // = 6 条 trace 行（CompletionCall 供前端回放累加 token 用量行）
+        assert_eq!(turn.len(), 6, "显示类子代理事件各落一条 trace 行");
+        assert!(turn.iter().all(|h| h.role == TRACE_ROLE));
+        assert!(
+            turn.iter().all(|h| h.tool_info.is_none()),
+            "trace 行不承载模型工具三元组"
+        );
     }
 
-    /// D5: 根/子事件交错时只有根事件入历史
+    /// 根派发生命周期事件（SubAgentStart/Complete）落 trace 展示行
+    #[test]
+    fn merge_dispatch_lifecycle_become_trace_rows() {
+        let mut turn = Vec::new();
+        for e in [
+            ev(AgentEventKind::SubAgentStart, Some("[{\"id\":null}]")),
+            ev(AgentEventKind::SubAgentComplete, Some("汇总")),
+        ] {
+            merge_event_into_turn(&mut turn, &e);
+        }
+        assert_eq!(turn.len(), 2);
+        assert!(turn.iter().all(|h| h.role == TRACE_ROLE));
+    }
+
+    /// 根/子事件交错时：根正文聚合不被 trace 行打断，子事件单独成行
     #[test]
     fn merge_mixed_root_and_sub() {
         let mut turn = Vec::new();
@@ -183,8 +363,10 @@ mod tests {
         ] {
             merge_event_into_turn(&mut turn, &e);
         }
-        assert_eq!(turn.len(), 1);
+        assert_eq!(turn.len(), 2);
+        assert_eq!(turn[0].role, "assistant");
         assert_eq!(turn[0].message.as_deref(), Some("派发前派发后"));
+        assert_eq!(turn[1].role, TRACE_ROLE);
     }
 
     /// 一轮正常对话：StepStart→3×StreamChunk→ToolCall→ToolResult→CompletionCall→StepComplete
@@ -203,10 +385,58 @@ mod tests {
             merge_event_into_turn(&mut turn, &e);
         }
 
-        assert_eq!(turn.len(), 1, "StepStart/CompletionCall/StepComplete 不入历史");
+        assert_eq!(turn.len(), 2, "StepStart/StepComplete 不入历史，CompletionCall 落 trace");
         assert_eq!(turn[0].role, "assistant");
         assert_eq!(turn[0].message.as_deref(), Some("Hello, world!"));
         assert!(turn[0].tool_info.is_none());
+        assert_eq!(turn[1].role, TRACE_ROLE, "CompletionCall 落展示 trace 行");
+    }
+
+    /// CompletionCall 携带的 provider id 应回填到本次调用的 assistant 文本行
+    #[test]
+    fn merge_completion_call_attaches_message_id() {
+        let mut turn = Vec::new();
+        for e in [
+            ev(AgentEventKind::StreamChunk, Some("第一段")),
+            ev(AgentEventKind::StreamChunk, Some("第二段")),
+            {
+                let mut e = ev(AgentEventKind::CompletionCall, None);
+                e.message_id = Some("msg_abc".into());
+                e
+            },
+        ] {
+            merge_event_into_turn(&mut turn, &e);
+        }
+
+        assert_eq!(turn.len(), 2);
+        assert_eq!(turn[0].message.as_deref(), Some("第一段第二段"));
+        assert_eq!(turn[0].message_id.as_deref(), Some("msg_abc"));
+        assert_eq!(turn[1].role, TRACE_ROLE, "CompletionCall 同时落展示 trace 行");
+    }
+
+    /// 只有工具调用、没有文本的调用:CompletionCall 无行可落,不 panic 也不新建行
+    #[test]
+    fn merge_completion_call_without_text_is_noop() {
+        let mut turn = Vec::new();
+        for e in [
+            {
+                let mut e = ev(AgentEventKind::ToolCall, None);
+                e.tool_name = Some("executeCommand".into());
+                e.tool_args = Some("{}".into());
+                e
+            },
+            {
+                let mut e = ev(AgentEventKind::CompletionCall, None);
+                e.message_id = Some("msg_tool_only".into());
+                e
+            },
+        ] {
+            merge_event_into_turn(&mut turn, &e);
+        }
+
+        assert_eq!(turn.len(), 2);
+        assert!(turn[0].message_id.is_none(), "工具调用行不应拿到 id");
+        assert_eq!(turn[1].role, TRACE_ROLE, "CompletionCall 仍落展示 trace 行");
     }
 
     /// 带工具调用的完整轮
@@ -266,7 +496,72 @@ mod tests {
         assert_eq!(turn[0].message.as_deref(), Some("答案"));
     }
 
-    /// 无 StreamChunk 的轮不产生任何行
+    /// 混合 chunk（可见文本 + 思考段）只保留可见前缀
+    #[test]
+    fn merge_strips_reasoning_in_mixed_chunk() {
+        let mut turn = Vec::new();
+        for e in [
+            ev(AgentEventKind::StreamChunk, Some("可见文本[reasoning-delta]思考内容")),
+            ev(AgentEventKind::StreamChunk, Some("[reasoning]旧格式思考")),
+            ev(AgentEventKind::StreamChunk, Some("a[reasoning]Summary(\"摘要\")b")),
+        ] {
+            merge_event_into_turn(&mut turn, &e);
+        }
+        assert_eq!(turn.len(), 1);
+        assert_eq!(turn[0].message.as_deref(), Some("可见文本ab"));
+    }
+
+    /// strip_reasoning_segments：与前端 routeTokenContent 同语义的状态机
+    #[test]
+    fn strip_reasoning_segments_matches_frontend_semantics() {
+        // 纯可见 / 纯思考
+        assert_eq!(strip_reasoning_segments("你好"), "你好");
+        assert_eq!(strip_reasoning_segments("[reasoning-delta]思考"), "");
+        assert_eq!(strip_reasoning_segments("[reasoning]思考"), "");
+        // 可见前缀保留，思考段丢弃
+        assert_eq!(strip_reasoning_segments("前[reasoning-delta]后"), "前");
+        // Summary 标记只剥离本体，前后可见文本保留
+        assert_eq!(
+            strip_reasoning_segments("a[reasoning]Summary(\"摘要\")b"),
+            "ab"
+        );
+        // 思考态中的 Summary 切回可见态，其后文本保留
+        assert_eq!(
+            strip_reasoning_segments("[reasoning-delta]思考[reasoning]Summary(\"摘要\")答案"),
+            "答案"
+        );
+        // 未闭合 Summary 按思考态处理到文本结束
+        assert_eq!(strip_reasoning_segments("a[reasoning]Summary(\"未闭合"), "a");
+    }
+
+    /// mem_to_ctx：模型口径兜底清洗正文中的思考标记（覆盖存量 DB 行）
+    #[test]
+    fn mem_to_ctx_strips_reasoning_in_content() {
+        let m = MemoryMessage {
+            role: "assistant".into(),
+            content: "正文[reasoning-delta]思考尾巴".into(),
+            tool_name: None,
+            tool_args: None,
+            tool_result: None,
+            message_id: None,
+            created_at: None,
+        };
+        let ctx = mem_to_ctx(&m);
+        assert_eq!(ctx.content, "正文");
+        // 工具结果分支不受影响
+        let m2 = MemoryMessage {
+            role: "tool".into(),
+            content: String::new(),
+            tool_name: Some("t".into()),
+            tool_args: None,
+            tool_result: Some("结果[reasoning-delta]".into()),
+            message_id: None,
+            created_at: None,
+        };
+        assert_eq!(mem_to_ctx(&m2).content, "结果[reasoning-delta]");
+    }
+
+    /// 无 StreamChunk 的轮不产生模型历史行（CompletionCall 仅落展示 trace 行）
     #[test]
     fn merge_empty_turn() {
         let mut turn = Vec::new();
@@ -277,7 +572,36 @@ mod tests {
         ] {
             merge_event_into_turn(&mut turn, &e);
         }
-        assert!(turn.is_empty(), "无正文无工具的轮不应产生历史行");
+        assert_eq!(turn.len(), 1, "无正文无工具的轮不产生模型历史行");
+        assert_eq!(turn[0].role, TRACE_ROLE);
+    }
+
+    /// 根级 Error 只落展示 trace 行（前端回放为红色错误条，与实时流 sink 一致）
+    #[test]
+    fn merge_error_becomes_trace_row() {
+        let mut turn = Vec::new();
+        let mut e = ev(AgentEventKind::Error, None);
+        e.error = Some("provider 超时".into());
+        merge_event_into_turn(&mut turn, &e);
+        assert_eq!(turn.len(), 1);
+        assert_eq!(turn[0].role, TRACE_ROLE);
+        // trace 行 JSON 应携带 error 字段（前端回放读 chunk.message）
+        let json = turn[0].message.as_deref().unwrap();
+        assert!(json.contains("provider 超时"), "trace JSON 需含错误文本: {json}");
+    }
+
+    /// CompletionCall trace 行需携带 token 用量（前端回放累加 tokenUsage 行）
+    #[test]
+    fn merge_completion_call_trace_carries_tokens() {
+        let mut turn = Vec::new();
+        let mut e = ev(AgentEventKind::CompletionCall, None);
+        e.input_tokens = Some(120);
+        e.output_tokens = Some(45);
+        merge_event_into_turn(&mut turn, &e);
+        assert_eq!(turn.len(), 1);
+        let json = turn[0].message.as_deref().unwrap();
+        assert!(json.contains("\"input_tokens\":120"), "trace JSON 需含 input_tokens: {json}");
+        assert!(json.contains("\"output_tokens\":45"), "trace JSON 需含 output_tokens: {json}");
     }
 }
 
@@ -293,6 +617,10 @@ mod tests {
 /// - 有 tool_result → content=tool_result
 /// - 有 tool_args  → content="[tool_call {name}] {args}"
 /// - 否则         → content=content
+///
+/// 模型口径兜底清洗：正文分支经 `strip_reasoning_segments` 剥离思考标记，
+/// 覆盖存量 DB 行中残留的 `[reasoning*]` 段（入库侧 `merge_event_into_turn`
+/// 已做同口径清洗，此处为双保险）。
 pub fn mem_to_ctx(m: &MemoryMessage) -> ContextMessage {
     let content = if let Some(r) = &m.tool_result {
         r.clone()
@@ -303,11 +631,12 @@ pub fn mem_to_ctx(m: &MemoryMessage) -> ContextMessage {
             a
         )
     } else {
-        m.content.clone()
+        strip_reasoning_segments(&m.content)
     };
     ContextMessage {
         role: m.role.clone(),
         content,
+        message_id: m.message_id.clone(),
     }
 }
 
@@ -323,6 +652,9 @@ pub fn hist_to_mem(h: &HistoryMessage) -> MemoryMessage {
         tool_name,
         tool_args,
         tool_result,
+        message_id: h.message_id.clone(),
+        // 落库时间由 DB DEFAULT（created_at）生成，写侧不填
+        created_at: None,
     }
 }
 

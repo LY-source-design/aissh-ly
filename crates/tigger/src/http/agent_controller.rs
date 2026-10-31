@@ -34,8 +34,11 @@ use futures::StreamExt;
 use crate::http::dto::*;
 use crate::http::ui_tool_socket::UiSocketHub;
 
-/// 历史会话查询默认返回条数
-const DEFAULT_HISTORY_LIMIT: usize = 50;
+/// 历史会话消息默认条数
+///
+/// 展示口径含 `role = trace` 的子代理事件行（每个子代理步骤/工具各一条），
+/// 会占用条数配额，因此默认值比纯模型历史口径更大。
+const DEFAULT_HISTORY_LIMIT: usize = 200;
 
 // ============================================================================
 // AppState — axum 注入的全局共享状态
@@ -274,9 +277,11 @@ async fn query_session_history(
         _ => DEFAULT_HISTORY_LIMIT,
     };
 
+    // 展示口径：包含 role=trace 的子代理事件行（历史回放子代理派发卡/工具调用）；
+    // 模型上下文仍走 load_recent_messages（不含 trace 行）
     match state
         .ai_agent_react_service
-        .query_session_messages(&session_id, limit)
+        .query_session_display_messages(&session_id, limit)
         .await
     {
         Ok(list) => {
@@ -288,6 +293,7 @@ async fn query_session_history(
                     tool_name: m.tool_name,
                     tool_args: m.tool_args,
                     tool_result: m.tool_result,
+                    created_at: m.created_at,
                 })
                 .collect();
             Json(ApiResponse::ok(dto)).into_response()

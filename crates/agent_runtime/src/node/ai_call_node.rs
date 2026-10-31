@@ -26,7 +26,7 @@ use futures::channel::mpsc;
 use futures::SinkExt;
 use futures::StreamExt;
 
-use crate::context::{hist_to_entry, hist_to_mem, merge_event_into_turn, ReActContext};
+use crate::context::{hist_to_entry, hist_to_mem, merge_event_into_turn, ReActContext, TRACE_ROLE};
 use crate::request::ReActRequest;
 use crate::sink::SinkService;
 
@@ -141,9 +141,14 @@ impl MultiThreadStrategyRouter<ReActRequest, ReActContext, AgentEventStream> for
             }
 
             // ===== 4. 利用本轮消息记录里程碑 =====
+            // trace 展示行（子代理事件 JSON）不参与里程碑检测，保持既有口径
             let entries: Vec<MileStoneEntry> = {
                 let guard = current_turn.lock();
-                guard.iter().map(hist_to_entry).collect()
+                guard
+                    .iter()
+                    .filter(|h| h.role != TRACE_ROLE)
+                    .map(hist_to_entry)
+                    .collect()
             };
             let _ = tracker.detect_and_record_milestone(&session_id, &entries);
 

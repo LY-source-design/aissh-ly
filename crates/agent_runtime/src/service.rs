@@ -104,6 +104,21 @@ impl AIAgentReActService {
         self.memory_repo.load_recent_messages(session_id, limit).await
     }
 
+    /// 查询指定会话的**展示用**历史消息（含子代理 trace 行，时间正序）
+    ///
+    /// 供 trigger 层"历史会话消息"接口使用：trace 行携带子代理事件 JSON，
+    /// 客户端据此回放派发卡/子分组/嵌套工具卡；模型上下文走
+    /// [`Self::query_session_messages`]（不含 trace 行）。
+    pub async fn query_session_display_messages(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<MemoryMessage>> {
+        self.memory_repo
+            .load_display_messages(session_id, limit)
+            .await
+    }
+
     /// 查询某用户的所有会话元数据（按最近活跃时间倒序）
     ///
     /// 只读入口：供 trigger 层"会话列表"接口调用，透传 domain 仓储的

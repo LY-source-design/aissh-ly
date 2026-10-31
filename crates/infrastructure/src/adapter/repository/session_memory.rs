@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS session_memory (
     tool_name   TEXT,
     tool_args   TEXT,
     tool_result TEXT,
+    message_id  TEXT,
     created_at  TEXT NOT NULL DEFAULT (datetime('now','localtime')),
     UNIQUE(session_id, seq)
 );
@@ -42,7 +43,7 @@ CREATE INDEX IF NOT EXISTS idx_session_memory_sid_seq ON session_memory(session_
 -- 2) 无正文且无任何工具载荷（空 assistant 行 / ToolResult 字段错配产生的空壳 tool 行）
 -- 保留：真 user/assistant 文本行、ToolCall 行（tool_args 非空）、ToolResult 行（tool_result 非空）
 DELETE FROM session_memory
- WHERE role NOT IN ('user', 'assistant', 'tool', 'system')
+ WHERE role NOT IN ('user', 'assistant', 'tool', 'system', 'trace')
     OR (content = '' AND tool_args IS NULL AND tool_result IS NULL);
 
 CREATE TABLE IF NOT EXISTS session_milestone_snapshot (
@@ -94,6 +95,25 @@ impl SqliteSessionMemoryRepository {
             conn.pragma_update(None, "journal_mode", "WAL")
                 .context("设置 WAL 模式失败")?;
             conn.execute_batch(MIGRATIONS).context("执行建表迁移失败")?;
+            // 存量库补列：SQLite 的 ADD COLUMN 不支持 IF NOT EXISTS，
+            // 先查 PRAGMA table_info 再决定是否 ALTER（幂等）。
+            let has_message_id = {
+                let mut stmt = conn.prepare("PRAGMA table_info(session_memory)")?;
+                let mut rows = stmt.query([])?;
+                let mut found = false;
+                while let Some(row) = rows.next()? {
+                    let name: String = row.get(1)?;
+                    if name == "message_id" {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            if !has_message_id {
+                conn.execute_batch("ALTER TABLE session_memory ADD COLUMN message_id TEXT")
+                    .context("存量库补 message_id 列失败")?;
+            }
             Ok(conn)
         })
         .await??;
@@ -107,6 +127,46 @@ impl SqliteSessionMemoryRepository {
     pub async fn open_default() -> Result<Self> {
         Self::open(&super::ssh::default_db_path()).await
     }
+
+    /// 读取最近 limit 条消息（时间正序）
+    ///
+    /// - `include_trace = false`：模型上下文口径，排除 `role = 'trace'` 展示行；
+    /// - `include_trace = true` ：历史展示口径，含 trace 行（子代理事件回放数据）。
+    async fn load_messages(
+        &self,
+        session_id: &str,
+        limit: usize,
+        include_trace: bool,
+    ) -> Result<Vec<MemoryMessage>> {
+        let session_id = session_id.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<MemoryMessage>> {
+            let guard = conn.lock();
+            let sql = if include_trace {
+                "SELECT role, content, tool_name, tool_args, tool_result, message_id, created_at
+                   FROM session_memory
+                  WHERE session_id = ?1
+                  ORDER BY seq DESC
+                  LIMIT ?2"
+            } else {
+                "SELECT role, content, tool_name, tool_args, tool_result, message_id, created_at
+                   FROM session_memory
+                  WHERE session_id = ?1 AND role <> 'trace'
+                  ORDER BY seq DESC
+                  LIMIT ?2"
+            };
+            let mut stmt = guard.prepare(sql)?;
+            let mut rows = stmt.query(rusqlite::params![session_id, limit as i64])?;
+            let mut list = Vec::new();
+            while let Some(row) = rows.next()? {
+                list.push(row_to_memory(row)?);
+            }
+            // DESC 取最近 N 条后反转成时间正序
+            list.reverse();
+            Ok(list)
+        })
+        .await?
+    }
 }
 
 /// session_memory 行 → MemoryMessage
@@ -117,6 +177,8 @@ fn row_to_memory(row: &Row<'_>) -> Result<MemoryMessage> {
         tool_name: row.get("tool_name")?,
         tool_args: row.get("tool_args")?,
         tool_result: row.get("tool_result")?,
+        message_id: row.get("message_id")?,
+        created_at: row.get("created_at")?,
     })
 }
 
@@ -159,32 +221,27 @@ impl SessionMemoryRepository for SqliteSessionMemoryRepository {
         session_id: &str,
         limit: usize,
     ) -> Result<Vec<MemoryMessage>> {
-        let session_id = session_id.to_string();
-        let conn = self.conn.clone();
-        tokio::task::spawn_blocking(move || -> Result<Vec<MemoryMessage>> {
-            let guard = conn.lock();
-            let mut stmt = guard.prepare(
-                "SELECT role, content, tool_name, tool_args, tool_result
-                 FROM session_memory
-                 WHERE session_id = ?1
-                 ORDER BY seq DESC
-                 LIMIT ?2",
-            )?;
-            let mut rows = stmt.query(rusqlite::params![session_id, limit as i64])?;
-            let mut list = Vec::new();
-            while let Some(row) = rows.next()? {
-                list.push(row_to_memory(row)?);
-            }
-            // DESC 取最近 N 条后反转成时间正序
-            list.reverse();
-            Ok(list)
-        })
-        .await?
+        self.load_messages(session_id, limit, false).await
+    }
+
+    async fn load_display_messages(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryMessage>> {
+        self.load_messages(session_id, limit, true).await
     }
 
     async fn append_messages(&self, session_id: &str, msgs: &[MemoryMessage]) -> Result<()> {
         let session_id = session_id.to_string();
-        let rows: Vec<(String, String, Option<String>, Option<String>, Option<String>)> = msgs
+        let rows: Vec<(
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = msgs
             .iter()
             .map(|m| {
                 (
@@ -193,6 +250,7 @@ impl SessionMemoryRepository for SqliteSessionMemoryRepository {
                     m.tool_name.clone(),
                     m.tool_args.clone(),
                     m.tool_result.clone(),
+                    m.message_id.clone(),
                 )
             })
             .collect();
@@ -202,10 +260,11 @@ impl SessionMemoryRepository for SqliteSessionMemoryRepository {
             let tx = guard.transaction()?;
             // seq 在事务内逐条取 MAX(seq)+1 自增（COALESCE 兜底空表）；
             // 同一事务内前一条 INSERT 对后续可见，故每条都 +1 顺序递增。
-            for (role, content, tool_name, tool_args, tool_result) in rows.iter() {
+            for (role, content, tool_name, tool_args, tool_result, message_id) in rows.iter() {
                 tx.execute(
-                    "INSERT INTO session_memory (session_id, seq, role, content, tool_name, tool_args, tool_result)
-                     SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, ?3, ?4, ?5, ?6
+                    "INSERT INTO session_memory
+                        (session_id, seq, role, content, tool_name, tool_args, tool_result, message_id)
+                     SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, ?3, ?4, ?5, ?6, ?7
                      FROM session_memory WHERE session_id = ?1",
                     rusqlite::params![
                         session_id,
@@ -214,6 +273,7 @@ impl SessionMemoryRepository for SqliteSessionMemoryRepository {
                         tool_name,
                         tool_args,
                         tool_result,
+                        message_id,
                     ],
                 )?;
             }

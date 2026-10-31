@@ -59,10 +59,14 @@ fn client_config() -> Arc<client::Config> {
     Arc::new(config)
 }
 
-/// 解析 OpenSSH PEM 私钥；加密私钥使用 password 字段作为口令解密
-fn parse_private_key(pem: &str, passphrase: Option<&str>) -> Result<PrivateKey> {
-    let key = PrivateKey::from_openssh(pem)
-        .context("私钥解析失败，仅支持 OpenSSH PEM 格式私钥")?;
+/// 从私钥文件路径加载 PEM 私钥；加密私钥使用 password 字段作为口令解密
+///
+/// 连接实体的 private_key 现为服务端密钥文件路径（私钥内容不落库），
+/// 连接时读取该文件并解析。
+fn parse_private_key(key_path: &str, passphrase: Option<&str>) -> Result<PrivateKey> {
+    let pem = std::fs::read_to_string(key_path)
+        .with_context(|| format!("读取私钥文件失败: {key_path}"))?;
+    let key = load_pem_private_key(&pem)?;
     if key.is_encrypted() {
         match passphrase {
             Some(p) if !p.is_empty() => Ok(key
@@ -73,6 +77,44 @@ fn parse_private_key(pem: &str, passphrase: Option<&str>) -> Result<PrivateKey> 
     } else {
         Ok(key)
     }
+}
+
+/// 解析 PEM 私钥，兼容三类常见来源：
+/// - OpenSSH 原生格式（`-----BEGIN OPENSSH PRIVATE KEY-----`，ssh-keygen 默认输出）
+/// - PKCS#1 RSA（`-----BEGIN RSA PRIVATE KEY-----`，openssl genrsa -traditional / ssh-keygen -m PEM）
+/// - PKCS#8 RSA（`-----BEGIN PRIVATE KEY-----`，openssl genpkey / openssl 3.x genrsa 默认输出）
+fn load_pem_private_key(pem: &str) -> Result<PrivateKey> {
+    use ssh_key::private::{KeypairData, RsaKeypair};
+
+    // OpenSSH 原生格式直接解析（加密私钥的解密由调用方处理）
+    if pem.contains("BEGIN OPENSSH PRIVATE KEY") {
+        return PrivateKey::from_openssh(pem)
+            .context("私钥解析失败，需为合法的 OpenSSH 格式私钥");
+    }
+
+    // PKCS#1 / PKCS#8：解出 DER 后按 RSA 算法构造 ssh-key 私钥
+    let (label, der) = pem_rfc7468::decode_vec(pem.as_bytes())
+        .context("PEM 解析失败，需为 OpenSSH / PKCS#1 RSA / PKCS#8 RSA 格式私钥")?;
+    let key_data = match label {
+        "RSA PRIVATE KEY" => {
+            use rsa::pkcs1::DecodeRsaPrivateKey;
+            let private = rsa::RsaPrivateKey::from_pkcs1_der(&der)
+                .context("PKCS#1 RSA 私钥解析失败")?;
+            KeypairData::Rsa(RsaKeypair::try_from(private)?)
+        }
+        "PRIVATE KEY" => {
+            use rsa::pkcs8::PrivateKeyInfoRef;
+            let pki = PrivateKeyInfoRef::try_from(der.as_slice())
+                .context("PKCS#8 私钥解析失败")?;
+            let private = rsa::RsaPrivateKey::try_from(pki)
+                .context("PKCS#8 私钥解析失败（仅支持 RSA 算法）")?;
+            KeypairData::Rsa(RsaKeypair::try_from(private)?)
+        }
+        other => bail!(
+            "不支持的私钥 PEM 类型（{other}），仅支持 OpenSSH / PKCS#1 RSA / PKCS#8 RSA 格式"
+        ),
+    };
+    PrivateKey::new(key_data, "").context("私钥构造失败")
 }
 
 /// russh SSH 会话端口
@@ -137,12 +179,13 @@ impl SshSessionPort for RusshSessionPort {
                     .context("SSH 密码认证请求失败")?
             }
             AuthType::PrivateKey => {
-                let pem = conn
+                // private_key 为服务端私钥文件路径（私钥内容不落库）
+                let key_path = conn
                     .private_key
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| anyhow::anyhow!("私钥认证需要提供私钥内容"))?;
-                let key = parse_private_key(pem, conn.password.as_deref())?;
+                    .ok_or_else(|| anyhow::anyhow!("私钥认证需要提供私钥文件路径"))?;
+                let key = parse_private_key(key_path, conn.password.as_deref())?;
                 // RSA 密钥需选择哈希算法：优先采用服务端 server-sig-algs 通告的值，缺省 sha512
                 let hash_alg = if matches!(key.algorithm(), Algorithm::Rsa { .. }) {
                     match handle.best_supported_rsa_hash().await {
@@ -205,5 +248,27 @@ impl SshSessionPort for RusshSessionPort {
             Some(handle) => !handle.is_closed(),
             None => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PKCS#1 RSA 测试私钥（ssh-keygen -m PEM / openssl genrsa -traditional 生成的常见格式，2048 位）
+    const PKCS1_KEY_PEM: &str = "-----BEGIN RSA PRIVATE KEY-----\nMIIEoQIBAAKCAQEAuOEW+r0Ee6hCAoJ0sZRoLB97fd3iHYZvY3PcHANLC25lpGzm\ner6SiZdUqglzOfjQJtxpZ4IsrmaV3o9l3Orn68RAg8g9Gu5/0xbI0ESGKeH1uJ7w\n0WawsWlB9UjGY44EjK29mUK34+zzNA+rxuB3YUX4uJrl52sMrf+NykseaXpbDkhJ\nII9VqL1q/GyON/CfhtHfWoPumi1yCcqtQHjuYKIVi1fp4eRxMHH6yGAMHCszUYc0\n4tII6ZYyw5GKj06rA6njDBih5rqIthoAWivfiLnzc42Ln7lDN/hSSwPamjwnupNP\nY4NY+nooUSImD4sRVZiV952N5hc/fbQ8nivYDQIDAQABAoIBAQCDU1i4aXX6xM2G\n7NYpokrRNNfK08cfw/PxyEYNHAW9rADFaJnbjO2YkQeR9T6FaompYR36acyFYdeJ\njYEFCVQO9IwDUESfkdT4xBGHZ3WJ4LlkGHrltDVFAIjazIQoCaSPrYaljHAFlrY3\nP/58OcxzK3n+4AD5fuA15Pb6QJvsvckS7hkhpRsRgjxcjz15zPfHlGPRlNpiJBxg\nwkkRA6nd/aqN4jz0UhppMlI/qXtxz+mb52SqHpMmxdLiMmNDLBrfoWxpPM/9zXPO\nr1rJauGcHe75TMVj9qnOqu8ILbO/7pGpJ1ZzBg5GGf9Iy7teOsw+9L3OFfHFLa1p\niYHeqrs9AoGBAOGkbHxdbNRc3aI7xGs/hfZnN3t2BRsuojDWT9GnFtbnAsVKW7Yh\n+CIg/hCKwy3N1UWfHTvpkvOG95AZ+zq/4NF4cKPepFenQ1YrYvdmE/wQtcc8znjz\nPBHGtAJyt62WodK9NyOlXWJ1h8/qBcOOtw5n3lj8al+IbW2NQDDUdCKfAoGBANHA\ntH9UqXGaot8MDT+e2aguGnIdCJb36r/V1PpotOA9CoxxrlBMSZpJWVA4w5evUOOV\nx7Okvuzh5CP5T84fKJ2h7BxN18BLPJywvYx/uRbaPQcJ4WwNYKYFkA7qk/vMj37Y\nTTLwabGgKQa9/b+Ta3RLShXP4oP23bZABTWTIVHTAoGAVdnAaQUGzjnTHdHNptyR\ndLHK20+JG9F/ZkN0NRl0yCk21ae4AzEjfqC86cBSCJBjD809SzlQbxWwBYTNIIo2\n2JwRh1fDgZIjPZreWbDd867L6tVI3Z32AfFvNes91W8VfN//JbHaOQbsuH+a18/p\n+DIu1/6Z3mVC9Uaj4LBEy5MCgYAeb95BU+G6sHvN7gvGHaDr/LSttnTWo2cXK0pa\ng/MrTvBG7QAkes17bAVf1LzdN/1+6O8vrEpgSW83oSfpezADn8mJWepi5wgGnMcE\nqkwLeuO8L7zcVxydOtVqtLOAqHByMaUSLTzJH7qUVeGKeTPwjjRT8fSmvZ3yoluf\nKJh/LQJ/Otorvcuc7VOzmAb+ArcGXWe+dbytyWH2I/wtFIJZjKVSDh1HsGXiBI/Y\nounjGTFTt472d1e6MfGokjONHq9/lFlLYaEnKtIgREDNGv87KO8Pdg4Acj23cKlp\nw0MihCeALNMzja2z1MkkN37fubzoqM5vVOWOSYhUdBoH7hse3Q==\n-----END RSA PRIVATE KEY-----\n";
+
+    #[test]
+    fn load_pkcs1_rsa_private_key() {
+        let key = load_pem_private_key(PKCS1_KEY_PEM).expect("PKCS#1 RSA 私钥应解析成功");
+        assert!(!key.is_encrypted());
+        assert!(matches!(key.algorithm(), Algorithm::Rsa { .. }));
+    }
+
+    #[test]
+    fn reject_unsupported_pem_label() {
+        // 非 RSA 的 PKCS#8 私钥（如 EC）：给出明确错误而非 panic
+        let ec_pem = "-----BEGIN PRIVATE KEY-----\nMHQCAQEEIAbPxKkpVEQeOwk\n-----END PRIVATE KEY-----\n";
+        assert!(load_pem_private_key(ec_pem).is_err());
     }
 }

@@ -108,20 +108,30 @@ impl EventAgent {
                         ev.content = Some(format!("[reasoning-delta]{}", reasoning));
                         events.push(ev);
                     }
-                    _ => {} // ToolCall 完整事件由 ToolExecutionCommitted 处理
+                    // 工具调用实时发射（流式/历史渲染对齐的关键）：
+                    // ToolExecutionCommitted 要等整个工具批次执行结束后才与
+                    // ToolResult 批量 emit（rig 语义，非实时），长时工具（如子代理
+                    // 派发）执行期间前端拿不到根卡，sub_agent_start 打不到标，
+                    // DispatchCard 缺失；而历史回放不依赖事件时序故完整——
+                    // 两套渲染不一致的根因。StreamAssistantItem(ToolCall) 在模型
+                    // 输出完整调用的瞬间即 emit，改从这里发根 ToolCall 事件。
+                    rig::streaming::StreamedAssistantContent::ToolCall { tool_call, internal_call_id } => {
+                        let mut ev = AgentEvent::new(
+                            AgentEventKind::ToolCall, name, user_id, session_id, 0,
+                        );
+                        ev.tool_name = Some(tool_call.function.name.clone());
+                        ev.tool_args = Some(tool_call.function.arguments.to_string());
+                        ev.internal_call_id = Some(internal_call_id);
+                        events.push(ev);
+                    }
+                    _ => {} // ToolCallDelta 增量不转换（完整调用见 ToolCall 分支）
                 }
             }
 
-            // 工具执行已提交(确定执行了)
-            rig::agent::MultiTurnStreamItem::ToolExecutionCommitted { tool_call, internal_call_id } => {
-                let mut ev = AgentEvent::new(
-                    AgentEventKind::ToolCall, name, user_id, session_id, 0,
-                );
-                ev.tool_name = Some(tool_call.function.name.clone());
-                ev.tool_args = Some(tool_call.function.arguments.to_string());
-                ev.internal_call_id = Some(internal_call_id);
-                events.push(ev);
-            }
+            // 工具执行已提交(确定执行了) — ToolCall 事件已由
+            // StreamAssistantItem(ToolCall) 实时发射，此处不再重复发
+            // （否则同一调用两张根卡 / 落两行历史）
+            rig::agent::MultiTurnStreamItem::ToolExecutionCommitted { .. } => {}
 
             // 工具结果
             rig::agent::MultiTurnStreamItem::StreamUserItem(content) => {
@@ -146,6 +156,7 @@ impl EventAgent {
                 );
                 ev.input_tokens = Some(call.usage.input_tokens);
                 ev.output_tokens = Some(call.usage.output_tokens);
+                ev.message_id = call.message_id.clone();
                 events.push(ev);
             }
 
@@ -300,8 +311,11 @@ impl DomainAgentRunner for EventAgent {
         // (system/user/assistant)能精确映射;tool 角色因 ContextMessage 无
         // tool_call_id/tool_name 字段,退化为 user 文本以避免 rig 因
         // tool_call/tool_result 不配对校验失败。后续 ContextMessage 结构化后修正。
-        let rig_history: Vec<rig::completion::Message> =
-            history.iter().map(ctx_to_rig_message).collect();
+        let rig_history: Vec<rig::completion::Message> = history
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| ctx_to_rig_message(idx, m))
+            .collect();
         self.spawn_event_stream(user_id, session_id, terminal_session_id, message, rig_history)
     }
 }
@@ -311,11 +325,28 @@ impl DomainAgentRunner for EventAgent {
 /// 当前 ContextMessage 只有 {role, content: String},无法表达 tool 消息所需的
 /// tool_call_id + tool_name 结构。故 tool 角色退化为 user 文本,避免 rig 因
 /// tool_call/tool_result 不配对校验失败。后续 ContextMessage 结构化后修正。
-fn ctx_to_rig_message(m: &ContextMessage) -> rig::completion::Message {
+///
+/// assistant 必须走结构化分支:rig 的 Responses API 转换器只按 `id` 是否为
+/// `Some` 判定——`Some` 产出 `content: [{type:"output_text",...}]`(dict 数组),
+/// `None` 退化为 easy-input 纯字符串,StepFun 等上游会因 `dict_type` 校验直接 400。
+/// 有 provider id 用真实 id;缺失(存量数据/工具调用行)时合成请求内唯一本地 id。
+fn ctx_to_rig_message(index: usize, m: &ContextMessage) -> rig::completion::Message {
     match m.role.as_str() {
         "system" => rig::completion::Message::system(&m.content),
         "user" => rig::completion::Message::user(&m.content),
-        "assistant" => rig::completion::Message::assistant(&m.content),
+        "assistant" => {
+            let id = m
+                .message_id
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("msg_local_{index}"));
+            rig::completion::Message::Assistant {
+                id: Some(id),
+                content: vec![rig::completion::AssistantContent::Text(
+                    rig::message::Text::new(m.content.clone()),
+                )],
+            }
+        }
         "tool" => rig::completion::Message::user(format!("[tool result] {}", m.content)),
         _ => rig::completion::Message::user(&m.content),
     }

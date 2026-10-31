@@ -117,14 +117,14 @@ impl PlanValidate {
 /// instruction(preamble)内含可用 agent 清单 + JSON 输出 schema,
 /// 由调用方包 EventAgent 后经 run() 非流式拿计划文本。
 pub struct PlannerAgentBuilder {
-    client: Arc<openai::Client>,
+    client: Arc<openai::CompletionsClient>,
     model: String,
     preamble: String,
 }
 
 impl PlannerAgentBuilder {
     pub fn new(
-        client: Arc<openai::Client>,
+        client: Arc<openai::CompletionsClient>,
         model: impl Into<String>,
         preamble: impl Into<String>,
     ) -> Self {

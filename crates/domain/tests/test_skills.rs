@@ -46,18 +46,35 @@ async fn skills_load_from_resource_and_mount_via_assembly_chain() {
     );
 
     // 2. loader 层: resource 路径基于 SkillLoaderConfig.resource_base 解析,
-    //    从 resources/agent/skills 加载出 ssh-diagnosis 技能
+    //    目录约定 agent/skills/{app-name}/common 为全局技能(read_dir 顺序不确定,按名查找)
     let skills_service =
         DefaultToolSkillsCreateService::new(SkillLoaderConfig::new(resources_dir()));
     let skills = skills_service.build_skills(&tool_skills_list);
-    assert_eq!(skills.len(), 1, "resources/agent/skills 应加载出 1 个技能");
-    assert_eq!(skills[0].name, "ssh-diagnosis");
-    assert!(
-        skills[0].description.contains("SSH"),
-        "技能描述应来自 frontmatter, 实际: {}",
-        skills[0].description
+    assert_eq!(
+        skills.len(),
+        5,
+        "agent/skills/sshAgent/common 应加载出 5 个全局技能"
     );
-    assert!(skills[0].body.contains("ping"));
+    let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+    for expected in [
+        "ssh-diagnosis",
+        "linux-health-check",
+        "service-troubleshooting",
+        "log-analysis",
+        "network-diagnosis",
+    ] {
+        assert!(names.contains(&expected), "应加载出技能 {expected}");
+    }
+    let diagnosis = skills
+        .iter()
+        .find(|s| s.name == "ssh-diagnosis")
+        .expect("应包含 ssh-diagnosis 技能");
+    assert!(
+        diagnosis.description.contains("SSH"),
+        "技能描述应来自 frontmatter, 实际: {}",
+        diagnosis.description
+    );
+    assert!(diagnosis.body.contains("ping"));
 
     // 3. tool 层: 渐进披露 — 工具描述中列出全部技能(发现),调用参数为 skill_name(激活)
     let tools = build_skill_tools(Arc::new(skills));
@@ -90,7 +107,7 @@ async fn skills_load_from_resource_and_mount_via_assembly_chain() {
     assert_eq!(vo.agent_name, "Skills 演示 Agent");
 
     tracing::info!(
-        "Skills 装配链路验证通过: 加载 1 个技能(ssh-diagnosis)并挂载到 agent {}",
+        "Skills 装配链路验证通过: 加载 7 个运维 SOP 技能并挂载到 agent {}",
         agent_id
     );
 }
@@ -101,4 +118,45 @@ async fn skills_empty_list_mounts_no_tool() {
     // (yml 中无 tool-skills-list 时等价此路径,装配仍应成功)
     let tools = build_skill_tools(Arc::new(Vec::new()));
     assert!(tools.is_empty());
+}
+
+/// 目录约定:agent/skills/{app-name}/common 为全局技能;
+/// {app-name}/{agent-name} 为该 agent 隔离技能,agent 级显式列出 common + 自身
+#[test]
+fn agent_level_skills_add_own_folder_on_top_of_common() {
+    let config = load_yml("ssh-agent.yml");
+    let service = DefaultToolSkillsCreateService::new(SkillLoaderConfig::new(resources_dir()));
+
+    // module 级 = 全局 common(5 个只读诊断技能)
+    let module_skills = service.build_skills(&config.module.chat_model.tool_skills_list);
+    assert_eq!(module_skills.len(), 5, "module 级 common 应加载 5 个全局技能");
+
+    // sshChangeAgent 显式列出 common + 自身目录 → 5 + 2 = 7
+    let change_agent = config
+        .module
+        .agents
+        .iter()
+        .find(|a| a.name == "sshChangeAgent")
+        .expect("ssh-agent.yml 应包含 sshChangeAgent");
+    let change_skills = service.build_skills(&change_agent.tool_skills_list);
+    assert_eq!(change_skills.len(), 7, "common(5) + 自身隔离目录(2) 应加载 7 个技能");
+    let names: Vec<&str> = change_skills.iter().map(|s| s.name.as_str()).collect();
+    for expected in ["disk-cleanup", "change-safety-checklist"] {
+        assert!(names.contains(&expected), "sshChangeAgent 应含隔离技能 {expected}");
+    }
+    for expected in ["ssh-diagnosis", "linux-health-check"] {
+        assert!(names.contains(&expected), "sshChangeAgent 应仍可见全局技能 {expected}");
+    }
+
+    // 未单独配置的 agent 继承 module 级 common
+    let diagnosis_agent = config
+        .module
+        .agents
+        .iter()
+        .find(|a| a.name == "sshDiagnosisAgent")
+        .expect("ssh-agent.yml 应包含 sshDiagnosisAgent");
+    assert!(
+        diagnosis_agent.tool_skills_list.is_empty(),
+        "sshDiagnosisAgent 未单独配置,应共享 module 级 common"
+    );
 }

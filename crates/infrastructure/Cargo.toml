@@ -13,6 +13,10 @@ tracing = { workspace = true }
 russh = { workspace = true }
 ssh-key = { workspace = true }
 
+# PKCS#1/PKCS#8(RSA) PEM 私钥解析（兼容 OpenSSH 之外的常见格式）
+rsa = { workspace = true }
+pem-rfc7468 = { workspace = true }
+
 # SFTP 文件传输(与 russh 0.63 匹配)
 russh-sftp = "3.0.1"
 

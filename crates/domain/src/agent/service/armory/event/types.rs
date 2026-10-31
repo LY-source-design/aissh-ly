@@ -72,6 +72,10 @@ pub struct AgentEvent {
     // ---- CompletionCall ----
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    /// 该次 provider 调用返回的 assistant message id(如 msg_...);
+    /// 回放历史时用它让 rig 走结构化 assistant 分支
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
 
     // ---- 子代理透出(全 optional; 缺省即旧行为) ----
     /// 归属层级; AgentEvent::new() 默认 Root, 存量构造点零改动
@@ -112,6 +116,7 @@ impl AgentEvent {
             tool_args: None,
             input_tokens: None,
             output_tokens: None,
+            message_id: None,
             agent_kind: AgentKind::Root,
             dispatch_id: None,
             parent_agent_name: None,

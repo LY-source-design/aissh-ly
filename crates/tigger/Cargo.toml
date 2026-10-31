@@ -7,7 +7,7 @@ edition = "2024"
 api = { path = "../api" }
 domain = { path = "../domain" }
 agent_runtime = { path = "../agent_runtime" }
-axum = { workspace = true }
+axum = { workspace = true, features = ["multipart"] }
 tower-http = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 tokio-stream = { workspace = true }

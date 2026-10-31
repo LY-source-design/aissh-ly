@@ -76,7 +76,8 @@ pub fn now_millis() -> i64 {
 
 /// SSH 连接实体（对齐 Java SshConnectionEntity）
 ///
-/// 密码/私钥在实体层持有明文；加解密由基础设施仓储负责（对齐 Java repository.toPO/toEntity）。
+/// 密码在实体层持有明文；private_key 为服务端私钥文件路径（私钥内容不落库）；
+/// 加解密由基础设施仓储负责（对齐 Java repository.toPO/toEntity）。
 #[derive(Debug, Clone)]
 pub struct SshConnection {
     pub id: Option<i64>,
@@ -87,6 +88,7 @@ pub struct SshConnection {
     pub username: String,
     pub auth_type: AuthType,
     pub password: Option<String>,
+    /// 私钥文件在服务端的保存路径（由 /ssh/upload_key 上传后回传，不存私钥内容本身）
     pub private_key: Option<String>,
     /// 凭据是否已加密存储（对齐 PO.encrypted，出入库时由仓储维护）
     pub encrypted: bool,

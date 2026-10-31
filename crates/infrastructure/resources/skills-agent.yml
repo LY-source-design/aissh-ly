@@ -18,9 +18,11 @@ config:
     chat-model:
       model: step-5-preview
       # Skills 技能书（可选）：resource 路径基于 SkillLoaderConfig.resource_base 解析
+      # 目录约定 agent/skills/{app-name}/common = 该 app 的全局技能；{app-name}/{agent-name} = 该 agent 隔离技能
+      # 本演示 yml 直接复用 sshAgent 的全局技能目录
       tool-skills-list:
         - type: resource
-          path: agent/skills
+          path: agent/skills/sshAgent/common
     # 智能体配置
     agents:
       - name: skillsOperator

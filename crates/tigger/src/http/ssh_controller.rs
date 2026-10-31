@@ -1,18 +1,22 @@
 //! ssh_controller — SSH 连接管理 + 终端操作 HTTP 控制器
 //!
 //! 对齐 Java SshConnectionController + SshTerminalController，共 22 个端点：
-//!   /api/v1/ssh — create/update/delete/get/list/connect/disconnect
+//!   /api/v1/ssh — create/update/delete/get/list/connect/disconnect/upload_key
 //!   /api/v1/ssh/terminal — open/exec/exec_channel/write/read/resize/close
 //!   /api/v1/ssh/file — list/change_dir/upload/upload_dir/download/delete/rename/mkdir
+//!
+//! 私钥采用「文件上传」模式：前端上传私钥文件 → 后端落盘到 data/keys/ 并返回路径，
+//! 连接配置仅保存该路径，私钥内容本身不落库。
 //!
 //! 错误码对齐 Java ResponseCode：
 //!   SUCCESS="0000" / UN_ERROR="0001" / ILLEGAL_PARAMETER="0002"
 //! 参数类错误（不能为空/不合法/不存在/未建立/已关闭）→ "0002"，其他 → "0001"
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::{
-    extract::{Query, State},
+    extract::{Multipart, Query, State},
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
@@ -61,6 +65,8 @@ pub fn ssh_routes() -> Router<AppState> {
         .route("/api/v1/ssh/connection_list", get(connection_list))
         .route("/api/v1/ssh/connect", post(connect))
         .route("/api/v1/ssh/disconnect", post(disconnect))
+        // 私钥文件上传（保存到服务端 data/keys/，返回路径供连接配置引用）
+        .route("/api/v1/ssh/upload_key", post(upload_key))
         // SSH 终端操作
         .route("/api/v1/ssh/terminal/open", post(open_terminal))
         .route("/api/v1/ssh/terminal/exec", post(exec_command))
@@ -105,6 +111,7 @@ fn to_entity(req: &SshConnectionRequest) -> SshConnection {
         username: req.username.clone().unwrap_or_default(),
         auth_type: AuthType::from_code(req.auth_type.unwrap_or(1)),
         password: req.password.clone(),
+        // 私钥文件路径（由 upload_key 上传后回传，不存私钥内容本身）
         private_key: req.private_key.clone(),
         encrypted: false,
         status: ConnectionStatus::Disconnected,
@@ -141,10 +148,136 @@ fn to_response(entity: &SshConnection) -> SshConnectionResponse {
         auth_type: entity.auth_type.code(),
         status: entity.status.code(),
         encrypted: if entity.encrypted { 1 } else { 0 },
+        // 仅回传私钥文件路径（非私钥内容本身）
+        private_key: entity.private_key.clone(),
         user_id: entity.user_id.clone(),
         created_at: entity.created_at.clone(),
         updated_at: entity.updated_at.clone(),
     }
+}
+
+// ============================================================================
+// 私钥文件上传
+// ============================================================================
+
+/// 私钥文件目录：默认 <root>/data/keys，可用环境变量 AISSH_KEY_DIR 覆盖
+fn default_key_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("AISSH_KEY_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    // tigger crate 位于 <root>/crates/tigger，根目录需再上跳两级
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("data")
+        .join("keys")
+}
+
+/// 私钥文件大小上限（64KB：PEM 私钥远小于此，防止异常大文件落盘）
+const MAX_KEY_FILE_BYTES: usize = 64 * 1024;
+
+/// 过滤上传文件名：仅保留末段基础名，字符白名单（字母数字 . - _），防路径穿越
+fn sanitize_file_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("key");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        "key".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// 上传私钥文件（multipart/form-data，字段名 `file`）
+///
+/// 文件落盘到 data/keys/<uuid>_<原始文件名>，返回保存路径；
+/// 连接配置后续仅保存该路径，私钥内容本身不落库。
+async fn upload_key(mut multipart: Multipart) -> impl IntoResponse {
+    // 提取 file 字段（field 借用 multipart，不能跨循环持有，故在循环内直接读取内容）
+    let mut uploaded: Option<(String, _)> = None;
+    while let Ok(Some(field)) = multipart.next_field().await {
+        if field.name() == Some("file") {
+            let file_name = field.file_name().unwrap_or("id_rsa").to_string();
+            match field.bytes().await {
+                Ok(b) => uploaded = Some((file_name, b)),
+                Err(e) => {
+                    return Json(ApiResponse::<KeyUploadResponse>::err(
+                        "0001",
+                        format!("读取上传文件内容失败: {e}"),
+                    ))
+                    .into_response();
+                }
+            }
+            break;
+        }
+    }
+    let Some((file_name, bytes)) = uploaded else {
+        return Json(ApiResponse::<KeyUploadResponse>::err(
+            "0002",
+            "未找到上传文件（字段名应为 file）",
+        ))
+        .into_response();
+    };
+
+    // 基础校验：非空、大小上限、PEM 私钥内容
+    if bytes.is_empty() {
+        return Json(ApiResponse::<KeyUploadResponse>::err("0002", "上传文件不能为空"))
+            .into_response();
+    }
+    if bytes.len() > MAX_KEY_FILE_BYTES {
+        return Json(ApiResponse::<KeyUploadResponse>::err(
+            "0002",
+            format!("私钥文件过大（上限 {MAX_KEY_FILE_BYTES} 字节）"),
+        ))
+        .into_response();
+    }
+    let content = String::from_utf8_lossy(&bytes);
+    if !content.contains("PRIVATE KEY") {
+        return Json(ApiResponse::<KeyUploadResponse>::err(
+            "0002",
+            "私钥文件格式不正确，需包含 PEM 私钥内容（-----BEGIN ... PRIVATE KEY-----）",
+        ))
+        .into_response();
+    }
+
+    // 落盘：<key_dir>/<uuid>_<原始文件名>
+    let key_dir = default_key_dir();
+    if let Err(e) = std::fs::create_dir_all(&key_dir) {
+        return Json(ApiResponse::<KeyUploadResponse>::err(
+            "0001",
+            format!("创建私钥目录失败: {e}"),
+        ))
+        .into_response();
+    }
+    let saved_path = key_dir.join(format!(
+        "{}_{}",
+        uuid::Uuid::new_v4().simple(),
+        sanitize_file_name(&file_name)
+    ));
+    if let Err(e) = std::fs::write(&saved_path, &bytes) {
+        return Json(ApiResponse::<KeyUploadResponse>::err(
+            "0001",
+            format!("保存私钥文件失败: {e}"),
+        ))
+        .into_response();
+    }
+
+    tracing::info!("私钥文件上传成功 path={}", saved_path.display());
+    Json(ApiResponse::ok(KeyUploadResponse {
+        path: saved_path.to_string_lossy().to_string(),
+    }))
+    .into_response()
 }
 
 // ============================================================================

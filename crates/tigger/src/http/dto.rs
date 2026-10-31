@@ -115,7 +115,10 @@ pub struct SessionHistoryQuery {
 /// 历史会话单条消息
 #[derive(Debug, Serialize)]
 pub struct SessionHistoryMessageResponse {
-    /// 角色：user / assistant / tool / system
+    /// 角色：user / assistant / tool / system / trace
+    ///
+    /// `trace` 行为子代理透出事件的展示用记录（content 为单条 AgentEvent JSON），
+    /// 客户端据此回放派发卡/子分组/嵌套工具卡；不进入模型上下文。
     pub role: String,
     /// 文本内容（工具调用/结果时可为空）
     pub content: String,
@@ -125,6 +128,9 @@ pub struct SessionHistoryMessageResponse {
     pub tool_args: Option<String>,
     #[serde(rename = "toolResult", skip_serializing_if = "Option::is_none")]
     pub tool_result: Option<String>,
+    /// 落库时间（本地时区字符串）；前端历史渲染用作时间戳，与流式接收渲染的消息头一致
+    #[serde(rename = "createdAt", skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 }
 
 /// 会话清单查询参数（按用户列出其所有会话）
@@ -168,6 +174,7 @@ pub struct SshConnectionRequest {
     #[serde(rename = "authType")]
     pub auth_type: Option<i32>,
     pub password: Option<String>,
+    /// 私钥文件在服务端的保存路径（由 /ssh/upload_key 上传后返回；后端只存路径，不存私钥内容本身）
     #[serde(rename = "privateKey")]
     pub private_key: Option<String>,
     #[serde(rename = "userId")]
@@ -197,12 +204,22 @@ pub struct SshConnectionResponse {
     pub auth_type: i32,
     pub status: i32,
     pub encrypted: i32,
+    /// 私钥文件保存路径（仅路径、不含私钥内容；密码认证时为 None）
+    #[serde(rename = "privateKey", skip_serializing_if = "Option::is_none")]
+    pub private_key: Option<String>,
     #[serde(rename = "userId")]
     pub user_id: String,
     #[serde(rename = "createdAt", skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
     #[serde(rename = "updatedAt", skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+}
+
+/// 私钥文件上传响应
+#[derive(Debug, Serialize)]
+pub struct KeyUploadResponse {
+    /// 私钥文件在服务端的保存路径（连接配置仅保存该路径）
+    pub path: String,
 }
 
 // ============================================================================

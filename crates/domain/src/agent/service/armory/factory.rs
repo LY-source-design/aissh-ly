@@ -36,7 +36,7 @@ pub type McpToolBundle = (Vec<rmcp::model::Tool>, rmcp::service::ServerSink);
 /// 对应 Java DefaultArmoryFactory.DynamicContext
 pub struct ArmoryDynamicContext {
     /// AI API 客户端（对应 Java openAiApi）
-    pub openai_client: Option<Arc<openai::Client>>,
+    pub openai_client: Option<Arc<openai::CompletionsClient>>,
     /// 已装配的 agent 组（对应 Java agentGroup: Map<String, BaseAgent>）
     pub agent_group: HashMap<String, AgentEntry>,
     /// 当前 workflow 索引（对应 Java currentStepIndex）

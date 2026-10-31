@@ -37,6 +37,8 @@ pub struct ContextMessage {
     pub role: String,
     /// 消息内容
     pub content: String,
+    /// provider 返回的 assistant message id(如 msg_...);非 assistant 行为 None
+    pub message_id: Option<String>,
 }
 
 /// 消息剪裁器契约

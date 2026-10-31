@@ -138,6 +138,7 @@ impl MultiThreadStrategyRouter<ReActRequest, ReActContext, AgentEventStream> for
             role: "user".into(),
             message: Some(req.message.clone()),
             tool_info: None,
+            message_id: None,
         });
         ctx.current_turn_messages = Arc::new(Mutex::new(turn));
 

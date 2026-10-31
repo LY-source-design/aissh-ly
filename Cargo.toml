@@ -47,6 +47,10 @@ parking_lot = "0.12"
 russh = { version = "0.63", default-features = false, features = ["flate2", "rsa", "ring"] }
 # ssh-key 仍为预发布版本, 与 russh 0.63 锁定的版本保持一致
 ssh-key = "=0.7.0-rc.11"
+# PKCS#1/PKCS#8(RSA) PEM 私钥解析: 兼容 openssl genrsa/genpkey 等非 OpenSSH 格式
+# rsa 版本须与 ssh-key 内部依赖一致(0.10.0-rc.18), 否则类型不互通
+rsa = "=0.10.0-rc.18"
+pem-rfc7468 = "1"
 
 # 本地数据库(SQLite,bundled 自动编译 C 源码,零外部依赖)
 rusqlite = { version = "0.40", features = ["bundled"] }

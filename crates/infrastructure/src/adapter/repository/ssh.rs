@@ -1,7 +1,8 @@
 //! adapter::repository::ssh — SSH 连接 SQLite 仓储（对齐 Java SshConnectionRepository + MyBatis mapper）
 //!
 //! 数据源：本地 SQLite 单文件（根目录 data/aissh.db，可用环境变量 AISSH_DB_PATH 覆盖）。
-//! 密码/私钥以 AES-256-GCM 加密后入库（对齐 Java PasswordEncryptor 策略）。
+//! 密码以 AES-256-GCM 加密后入库（对齐 Java PasswordEncryptor 策略）；
+//! private_key 列仅存私钥文件路径（私钥内容不落库，随密码一并加密存储）。
 //!
 //! rusqlite 为同步库，所有数据库操作通过 `tokio::task::spawn_blocking` 包裹，
 //! 连接本体以 `Arc<Mutex<Connection>>` 共享（SQLite 单写者，串行化访问）。
@@ -76,6 +77,7 @@ struct ConnectionRow {
     username: String,
     auth_type: i32,
     password: Option<String>,
+    /// 私钥文件路径（非私钥内容）
     private_key: Option<String>,
     encrypted: bool,
     status: i32,

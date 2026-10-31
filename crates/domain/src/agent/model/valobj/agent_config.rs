@@ -245,8 +245,10 @@ pub struct Agent {
     #[serde(default, rename = "tool-mcp-list")]
     pub tool_mcp_list: Vec<ToolMcp>,
     /// agent 级 Skills 列表（对应 Java ChatModel.ToolSkills）
-    /// 增量语义：非空时该 agent 的 Skills = module.chat-model.tool-skills-list + 本列表；
-    /// module 级置空时退化为该 agent 独占本列表
+    /// 覆盖语义（父子隔离）：非空时该 agent 仅挂载本列表的技能（不叠加 module 级），
+    /// 为空时共享 module.chat-model.tool-skills-list（全局默认，兼容旧配置）
+    /// 目录约定：agent/skills/{app-name}/common 为全局；{app-name}/{agent-name} 为该 agent 隔离技能，
+    /// 需保留全局技能时在此显式同时列出 common 与自身目录
     #[serde(default, rename = "tool-skills-list")]
     pub tool_skills_list: Vec<ToolSkills>,
 }
