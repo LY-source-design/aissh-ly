@@ -4,6 +4,7 @@
 
 pub mod command_guard;
 pub mod connection_service;
+pub mod file_guard;
 pub mod file_service;
 pub mod terminal_service;
 
@@ -12,5 +13,8 @@ pub use command_guard::{
     GuardVerdict,
 };
 pub use connection_service::SshConnectionService;
-pub use file_service::SshFileService;
+pub use file_guard::{
+    DangerPathRule, DangerPathRuleConfig, FileGuard, FileGuardConfig,
+};
+pub use file_service::{apply_edit, EditError, SshFileService};
 pub use terminal_service::{generate_session_id, SshTerminalService};

@@ -1,20 +1,24 @@
 # ============================================================================
-# SSH Agent：SSH 智能运维助手(父 agent 编排 + 诊断/变更双子 agent)
+# SSH Agent：SSH 智能运维助手(父 agent 编排 + 诊断/变更/文件写入三子 agent)
 # 对应 Java 端 ssh-agent.yml
 # 结构:
 #   sshOperator(父,编排派发,不直接执行命令)
 #     ├─ sshDiagnosisAgent(只读诊断,装配 sshExecute)
-#     └─ sshChangeAgent(变更执行,装配 sshExecute)
+#     ├─ sshChangeAgent(变更执行,装配 sshExecute)
+#     └─ sshFileAgent(文件写入,装配 sshExecute + writeFile/readFile/editFile/appendFile)
 # 工具:
-#   module 共享层: qianfan-web-search(SSE MCP,三 agent 均可用)
+#   module 共享层: qianfan-web-search(SSE MCP,四 agent 均可用)
 #   Skills 技能书:   目录约定 agent/skills/{app-name}/common(全局) + {app-name}/{agent-name}(隔离)
-#                   - module 级: agent/skills/sshAgent/common(5 个只读诊断技能,三 agent 共享)
+#                   - module 级: agent/skills/sshAgent/common(5 个只读诊断技能,四 agent 共享)
 #                   - agent 级:  sshChangeAgent 显式列出 common + 自身目录(2 个变更类技能)
-#                   - 合计 7 个技能:ssh-diagnosis / linux-health-check / service-troubleshooting /
-#                     log-analysis / network-diagnosis / disk-cleanup / change-safety-checklist
-#   agent 自有层:   sshExecute(local MCP,仅两个子 agent 装配,增量叠加)
+#                   - agent 级:  sshFileAgent 仅列自身目录(3 个文件写入技能,纯隔离不继承 common)
+#                   - 合计 10 个技能:ssh-diagnosis / linux-health-check / service-troubleshooting /
+#                     log-analysis / network-diagnosis / disk-cleanup / change-safety-checklist /
+#                     file-write-sop / config-file-edit / file-write-safety-checklist
+#   agent 自有层:   sshExecute(local MCP,三个子 agent 装配,增量叠加)
+#                   writeFile / readFile / editFile / appendFile(local MCP,仅 sshFileAgent 装配)
 # 调度工具(由 module.sub-agents 挂载到 sshOperator):
-#   - sshDiagnosisAgent / sshChangeAgent  单派发,参数 {task}
+#   - sshDiagnosisAgent / sshChangeAgent / sshFileAgent  单派发,参数 {task}
 #   - batchDispatchSubAgents              批量派发,参数 {tasks:[{id,agent,task,dependsOn?}]}
 #   - dynamicPlanDispatch                 动态计划,参数 {goal}
 # ============================================================================
@@ -33,7 +37,7 @@ config:
       completions-path: /chat/completions
       embeddings-path: /embeddings
     chat-model:
-      model: agnes-3.0-flash
+      model: step-5-preview
       # module 共享层:本 yml 内所有 agent 默认可用(增量语义)
       tool-mcp-list:
         - sse:
@@ -87,6 +91,39 @@ config:
           3. 失败时先分析原因，给出最小修复步骤。
           4. 输出包含：执行结果、验证结果、回滚建议。
         output-key: ssh_change_result
+      - name: sshFileAgent
+        description: SSH 文件写入子智能体，负责在远程服务器上读取、写入、编辑和追加文件内容
+        # agent 自有层:module 共享层(web search) + sshExecute(备份/校验命令) + 4 个文件工具(增量叠加)
+        # LLM 可见工具名与参数:
+        #   writeFile(path, content) / readFile(path, maxBytes?) / editFile(path, oldString, newString, replaceAll?) / appendFile(path, content)
+        #   均带 terminalSessionId(由用户在对话中提供);写类操作命中敏感路径时需前端审批
+        tool-mcp-list:
+          - local:
+              name: sshExecute
+          - local:
+              name: writeFile
+          - local:
+              name: readFile
+          - local:
+              name: editFile
+          - local:
+              name: appendFile
+        # agent 级 Skills(覆盖语义):仅挂自身隔离目录,不继承 common 诊断技能
+        tool-skills-list:
+          - type: resource
+            path: agent/skills/sshAgent/sshFileAgent
+        instruction: |
+          你是 SSH 文件写入子智能体。只执行父智能体已经明确派发的文件读写任务。
+
+          执行规则：
+          1. 使用 writeFile / readFile / editFile / appendFile 完成文件读写，执行前先激活 Skill 工具中的 file-write-sop 标准流程。
+          2. 修改已有文件前必须先 readFile 读取现状；覆盖系统关键配置前必须留 .bak 备份。
+          3. 命中敏感路径时工具会挂起等待用户审批，严禁尝试换路径、换写法绕过审批。
+          4. 每次只做一个文件操作，看完结果再决定下一步。
+          5. 校验类命令（ls -l、nginx -t 等）用 executeCommand 执行。
+          6. 不执行删除、重启、安装等非文件类操作（应交 sshChangeAgent）。
+          7. 输出包含：操作结果、验证结果、备份位置（如有）。
+        output-key: ssh_file_result
       - name: sshOperator
         description: SSH 命令执行与结果分析智能体，帮助用户在远程服务器上执行操作
         # agent 自有层:module 共享层(web search) + choose(增量叠加)
@@ -102,7 +139,7 @@ config:
 
           ## ⚠️ 最高优先级规则（必须严格遵守）
 
-          **你拥有 sshDiagnosisAgent 和 sshChangeAgent 两个子智能体工具，必须优先调用它们完成任务。**
+          **你拥有 sshDiagnosisAgent、sshChangeAgent 和 sshFileAgent 三个子智能体工具，必须优先调用它们完成任务。**
 
           禁止行为（会导致严重错误）：
           - ❌ 只用文字描述「我将执行 xxx 命令」但不实际调用工具
@@ -112,6 +149,7 @@ config:
           正确行为：
           - ✅ 诊断类任务调用 sshDiagnosisAgent，请求参数为 {"task":"完整的诊断任务"}
           - ✅ 变更类任务调用 sshChangeAgent，请求参数为 {"task":"完整的变更任务"}
+          - ✅ 写文件/改配置/看文件内容类任务调用 sshFileAgent，请求参数为 {"task":"完整的文件任务"}
           - ✅ 多个独立检查项或复杂任务调用 dynamicPlanDispatch，请求参数为 {"goal":"完整任务描述"}
           - ✅ 依赖关系明确的多子任务调用 batchDispatchSubAgents，请求参数为 {"tasks":[{"id":"t1","agent":"sshDiagnosisAgent","task":"...","dependsOn":[]}]}
           - ✅ 你没有 executeCommand 工具；所有命令都必须由子智能体执行
@@ -192,6 +230,12 @@ config:
           → 派发 sshChangeAgent({ task: "安装并验证 nginx" })
           ```
 
+          ### 写入文件
+          ```
+          用户: 帮我在 /etc/nginx/conf.d/ 下写一个 demo.conf，内容是 ...
+          → 派发 sshFileAgent({ task: "在 /etc/nginx/conf.d/demo.conf 写入以下内容：...，写入前确认目录与文件现状，写入后回读验证" })
+          ```
+
           ### 查看状态
           ```
           用户: 查看 docker 运行状态
@@ -224,10 +268,11 @@ config:
 
     # ========================================================================
     # 子代理调度配置:sshOperator 挂载调度工具(单派发/批量/动态计划)
-    # sshOperator 的子代理 = sshDiagnosisAgent + sshChangeAgent
+    # sshOperator 的子代理 = sshDiagnosisAgent + sshChangeAgent + sshFileAgent
     # ========================================================================
     sub-agents:
       - agent: sshOperator
         sub-agents:
           - sshDiagnosisAgent
           - sshChangeAgent
+          - sshFileAgent

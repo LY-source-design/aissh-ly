@@ -64,3 +64,30 @@ pub struct SftpMkdirRequest {
     pub connection_id: String,
     pub path: String,
 }
+
+/// 读取文件内容请求（限量读：超过 max_bytes 截断）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpReadRequest {
+    pub connection_id: String,
+    pub path: String,
+    pub max_bytes: u64,
+}
+
+/// 覆盖写文件内容请求（不存在则创建；父目录由网关按 mkdir -p 语义创建）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpWriteRequest {
+    pub connection_id: String,
+    pub remote_path: String,
+    pub content: String,
+}
+
+/// 追加写文件内容请求（不存在则创建；写至末尾）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpAppendRequest {
+    pub connection_id: String,
+    pub remote_path: String,
+    pub content: String,
+}

@@ -14,17 +14,14 @@
 //!   命令结束信号权威可靠,退出码随 marker 返回,超时由模型通过 timeoutSeconds 自选
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use rig::tool::{DynamicTool, ToolContext, ToolExecutionError, ToolOutput};
 use serde_json::json;
 
-use crate::agent::service::interaction::{
-    CommandApprovalRequest, InteractionResult, ToolSessionId, UiChoiceChannel,
-};
+use super::approval::request_approval;
+use crate::agent::service::interaction::{ToolSessionId, UiChoiceChannel};
 use crate::agent::service::waiter_service::WaiterService;
 use crate::ssh::service::{CommandGuard, GuardMode, GuardModeStore, GuardVerdict, SshTerminalService};
-use uuid::Uuid;
 
 /// 工具名(对齐 Java 暴露给模型的方法名,降低提示词迁移成本)
 pub const SSH_EXECUTE_TOOL_NAME: &str = "executeCommand";
@@ -38,9 +35,6 @@ const ARG_TIMEOUT_SECONDS: &str = "timeoutSeconds";
 
 /// marker 版默认超时(毫秒):查看类命令 30s 足够
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-
-/// 命令审批等待的最长时长(秒):与 choose 对齐,超时视为拒绝,避免工具永久挂起
-const APPROVAL_TIMEOUT_SECS: u64 = 300;
 
 /// 构造 SSH executeCommand 动态工具（稳定轮询完成判定，旧版）
 ///
@@ -314,7 +308,7 @@ async fn execute_with_marker(
         .and_then(|sid| mode_store.get(sid))
         .unwrap_or(GuardMode::Rules);
     if let GuardVerdict::Confirm { reason } = guard.check(mode, command) {
-        match confirm_command(waiter, ui, chat_session_id.as_deref(), command, &reason, mode).await {
+        match request_approval(waiter, ui, chat_session_id.as_deref(), command, &reason, mode).await {
             // 用户批准,继续执行
             Ok(true) => {}
             // 用户拒绝/超时/连接关闭/渠道不可用:不执行,向模型返回结构化失败
@@ -368,62 +362,6 @@ async fn execute_with_marker(
                 })
                 .to_string(),
             ))
-        }
-    }
-}
-
-/// 命令审批核心逻辑(对齐 choose_tool 结构)
-///
-/// - chat sessionId 为空 → `Err(...)`:无法定位前端连接,安全拒绝
-/// - `waiter.put(task_id)` → `ui.notify_command_approval` 返回 false →
-///   `waiter.cancel` → `Err(...)`:前端确认渠道不可用(未建立 WebSocket)
-/// - `timeout(300s, rx)`:
-///   - `CommandApproval(resp)` 且 `approved` → `Ok(true)` 继续执行
-///   - `approved=false` / 连接关闭(rx 被丢弃) / 超时 / Choose 变体(防御)
-///     → `Ok(false)` 拒绝执行
-async fn confirm_command(
-    waiter: &WaiterService,
-    ui: &dyn UiChoiceChannel,
-    chat_session_id: Option<&str>,
-    command: &str,
-    reason: &str,
-    mode: GuardMode,
-) -> Result<bool, String> {
-    // 无会话上下文:无法定位前端连接,安全拒绝
-    let session_id = match chat_session_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => s.to_string(),
-        None => {
-            return Err("命令需要人工确认,但当前会话上下文缺失".to_string());
-        }
-    };
-
-    // 登记等待槽位并推送审批请求
-    let task_id = Uuid::new_v4().to_string();
-    let rx = waiter.put(task_id.clone());
-    let req = CommandApprovalRequest {
-        task_id: task_id.clone(),
-        command: command.to_string(),
-        reason: reason.to_string(),
-        mode: mode.as_str().to_string(),
-    };
-    if !ui.notify_command_approval(&session_id, req).await {
-        waiter.cancel(&task_id);
-        return Err("前端确认渠道不可用(未建立 WebSocket 连接)".to_string());
-    }
-
-    // 挂起等待用户审批(超时/连接关闭均视为拒绝)
-    match tokio::time::timeout(Duration::from_secs(APPROVAL_TIMEOUT_SECS), rx).await {
-        Ok(Ok(InteractionResult::CommandApproval(resp))) => Ok(resp.approved),
-        // 连接关闭(等待槽位被撤销)/ 超时:视为拒绝
-        Ok(Err(_)) => Ok(false),
-        // 防御:收到非审批类交互结果(协议错乱),视为拒绝
-        Ok(Ok(_)) => {
-            waiter.cancel(&task_id);
-            Ok(false)
-        }
-        Err(_) => {
-            waiter.cancel(&task_id);
-            Ok(false)
         }
     }
 }

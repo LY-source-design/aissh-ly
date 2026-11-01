@@ -1,0 +1,31 @@
+# file_guard — AI 文件写入拦截校验规则
+#
+# 语义:
+#   - 本文件存在且 rules 显式提供时,整体替换代码内置默认规则(不合并);
+#   - rules 省略/为空或缺文件时,回落代码内置默认规则(见 domain file_guard.rs DEFAULT_RULES);
+#   - 解析失败或正则编译失败时,回落内置规则并在启动日志告警(不阻断启动)。
+#
+# 注意:拦截模式(confirm_all / rules / allow_all)不在此配置 ——
+#   由前端在对话输入区选择,随每次 chat 请求上传,服务端按 sessionId 暂存(与命令守卫共用)。
+#
+# pattern 为正则(大小写不敏感),对规范化后的绝对路径字符串匹配
+# (service 层先 canonicalize 再校验,防 `..` / 相对路径绕过)。
+# 仅拦截 AI 工具通道的写操作(writeFile / editFile / appendFile),readFile 只读不过守卫。
+
+rules:
+  - name: 系统账号文件
+    pattern: '(^|/)etc/passwd$'
+  - name: 密码影子文件
+    pattern: '(^|/)etc/shadow$'
+  - name: sudo 提权配置
+    pattern: '(^|/)etc/sudoers(\.d/|$)'
+  - name: 开机挂载表
+    pattern: '(^|/)etc/fstab$'
+  - name: 内核与启动目录
+    pattern: '(^|/)boot/'
+  - name: 设备文件目录
+    pattern: '(^|/)dev/'
+  - name: 内核伪文件系统
+    pattern: '(^|/)(proc|sys)/'
+  - name: SSH 密钥与配置
+    pattern: '(^|/)\.ssh/'

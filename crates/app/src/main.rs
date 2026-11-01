@@ -7,15 +7,17 @@ use std::sync::Arc;
 
 use agent_runtime::AIAgentReActService;
 use domain::agent::service::armory::matter::mcp::server::{
-    build_choose_tool, build_ssh_execute_tool_v2,
+    build_append_file_tool, build_choose_tool, build_edit_file_tool, build_read_file_tool,
+    build_ssh_execute_tool_v2, build_write_file_tool,
 };
 use domain::agent::service::armory::matter::skills::SkillLoaderConfig;
 use domain::agent::service::armory::{ArmoryFactory, ArmoryService};
 use domain::agent::{AgentConfigRepository, UiChoiceChannel, WaiterService};
 use domain::agent::SessionMemoryRepository;
 use domain::ssh::{
-    CommandGuard, GuardModeStore, SshConnectionRepository, SshConnectionService, SshExecPort,
-    SshFilePort, SshFileService, SshSessionPort, SshTerminalService, TerminalSessionPort,
+    CommandGuard, FileGuard, GuardModeStore, SshConnectionRepository, SshConnectionService,
+    SshExecPort, SshFilePort, SshFileService, SshSessionPort, SshTerminalService,
+    TerminalSessionPort,
 };
 use infrastructure::adapter::port::ssh::{
     RusshExecPort, RusshFilePort, RusshSessionPort, RusshTerminalPort,
@@ -69,6 +71,35 @@ fn load_command_guard() -> Arc<CommandGuard> {
             );
             Arc::new(
                 CommandGuard::with_builtin_rules()
+                    .expect("内置默认规则应可编译(已被单测覆盖)"),
+            )
+        }
+    }
+}
+
+/// 启动时加载文件写入守卫(危险路径规则)
+///
+/// 读取 resources/rule_config/file_guard.yml:存在则按其 rules 整体替换内置规则,
+/// 缺失或解析失败回落内置规则并告警——不阻断启动。
+fn load_file_guard() -> Arc<FileGuard> {
+    let path = resources_dir().join("rule_config").join("file_guard.yml");
+    match FileGuard::load_from_yml(&path) {
+        Ok(guard) => {
+            info!(
+                "📁 文件写入守卫已加载: {} 条规则 ({})",
+                guard.rule_count(),
+                path.display()
+            );
+            Arc::new(guard)
+        }
+        Err(e) => {
+            error!(
+                "⚠️ 文件写入规则加载失败({}),回落内置规则: {}",
+                path.display(),
+                e
+            );
+            Arc::new(
+                FileGuard::with_builtin_rules()
                     .expect("内置默认规则应可编译(已被单测覆盖)"),
             )
         }
@@ -182,7 +213,49 @@ async fn main() {
     // choose 对应 ssh-agent.yml 中 tool-mcp-list.local.name
     factory.local_tool_registry().register(
         "choose",
-        build_choose_tool(waiter_service.clone(), ui_choice_channel),
+        build_choose_tool(waiter_service.clone(), ui_choice_channel.clone()),
+    );
+
+    // 文件写入子智能体(sshFileAgent)的 local 工具:
+    // writeFile / editFile / appendFile 走 FileGuard 审批链路(与 sshExecute 同款),
+    // readFile 只读不过守卫
+    let file_guard = load_file_guard();
+    factory.local_tool_registry().register(
+        "writeFile",
+        build_write_file_tool(
+            ssh_file_service.clone(),
+            ssh_terminal_service.clone(),
+            file_guard.clone(),
+            guard_mode_store.clone(),
+            waiter_service.clone(),
+            ui_choice_channel.clone(),
+        ),
+    );
+    factory.local_tool_registry().register(
+        "editFile",
+        build_edit_file_tool(
+            ssh_file_service.clone(),
+            ssh_terminal_service.clone(),
+            file_guard.clone(),
+            guard_mode_store.clone(),
+            waiter_service.clone(),
+            ui_choice_channel.clone(),
+        ),
+    );
+    factory.local_tool_registry().register(
+        "appendFile",
+        build_append_file_tool(
+            ssh_file_service.clone(),
+            ssh_terminal_service.clone(),
+            file_guard.clone(),
+            guard_mode_store.clone(),
+            waiter_service.clone(),
+            ui_choice_channel.clone(),
+        ),
+    );
+    factory.local_tool_registry().register(
+        "readFile",
+        build_read_file_tool(ssh_file_service.clone(), ssh_terminal_service.clone()),
     );
 
     info!(
@@ -193,6 +266,14 @@ async fn main() {
     // === Step 3: async 装配所有 agent（含 MCP + local 工具初始化）===
     // accept_armory_agents 内部会先 async 连接 MCP 服务器（Streamable HTTP / Legacy SSE / Stdio）,
     // 同步收集 local 工具(DynamicTool),再启动同步责任链完成 Agent 构建
+
+    // 意图判断子系统的 LLM 配置捕获：accept_armory_agents 会移动 configs，
+    // 故先取第一个 agent 配置的 AI API + 模型名（对标 Java 由 IntentService
+    // 在分类前注入 Agent 自己的 API 配置；无配置时 intent_service 为 None）
+    let intent_llm_config = configs
+        .first()
+        .map(|c| (c.module.ai_api.clone(), c.module.chat_model.model.clone()));
+
     let service = ArmoryService::new(factory.clone());
     if let Err(e) = service.accept_armory_agents(configs).await {
         error!("❌ Agent 装配失败: {}", e);
@@ -208,6 +289,18 @@ async fn main() {
     // milestone_tracker 为 AiCallNode(每轮 detect 写入) 与 MileStoneProvider(读取注入 prompt)
     // 共享的跨轮、按 sessionId 隔离单例
     let milestone_tracker = Arc::new(domain::agent::service::context::MileStoneTracker::new());
+    // 意图上下文跟踪器单例：IntentService(分类后写) 与 IntentContextProvider(读注入 prompt) 共享
+    let intent_tracker = Arc::new(domain::agent::service::intent::IntentContextTracker::new());
+    // LLM 意图分类器：复用 agent 同源 AI API 配置（from_ai_api，app 层免直接依赖 rig）。
+    // configs 为空（无 agent 配置）时 intent_service 为 None，AiCallNode 跳过分类与反馈回路
+    let intent_service = intent_llm_config.map(|(ai_api, model)| {
+        Arc::new(domain::agent::service::intent::IntentService::new(
+            intent_tracker.clone(),
+            Some(domain::agent::service::intent::LLMIntentClassifier::from_ai_api(
+                &ai_api, model,
+            )),
+        ))
+    });
     // 收集所有 ContextProvider 实现，按 order 降序执行富化
     let mut context_service_inner = domain::agent::service::context::ContextService::new();
     context_service_inner.register(Box::new(
@@ -221,6 +314,10 @@ async fn main() {
             memory_repo.clone(),
         ),
     ));
+    // 意图富化（order=75）：分类先于富化执行，provider 经 tracker 读最近意图注入 [用户意图]
+    context_service_inner.register(Box::new(
+        domain::agent::service::context::IntentContextProvider::new(intent_tracker),
+    ));
     let context_service = Arc::new(context_service_inner);
 
     // === Step 3.5: 构造 AIAgentReActService（agent_runtime 层）===
@@ -230,6 +327,7 @@ async fn main() {
         context_service,
         milestone_tracker,
         memory_repo,
+        intent_service,
     ));
 
     // === Step 4: 构建 AppState + 启动 axum ===

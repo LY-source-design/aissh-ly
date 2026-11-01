@@ -9,13 +9,13 @@ pub mod port;
 pub mod service;
 
 pub use entity::{
-    AuthType, CommandExecResult, ConnectionStatus, FileEntry, SshConnection, SshConnectionConfig,
-    TerminalSession,
+    AuthType, CommandExecResult, ConnectionStatus, FileContent, FileEntry, SshConnection,
+    SshConnectionConfig, TerminalSession,
 };
 pub use port::{
     SshConnectionRepository, SshExecPort, SshFilePort, SshSessionPort, TerminalSessionPort,
 };
 pub use service::{
-    CommandGuard, DangerRule, GuardMode, GuardModeStore, GuardVerdict, SshConnectionService,
-    SshFileService, SshTerminalService,
+    apply_edit, CommandGuard, DangerPathRule, DangerRule, EditError, FileGuard, GuardMode,
+    GuardModeStore, GuardVerdict, SshConnectionService, SshFileService, SshTerminalService,
 };

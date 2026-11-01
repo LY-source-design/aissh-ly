@@ -16,12 +16,16 @@ use anyhow::{Context, Result, bail};
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::fs::DirEntry;
 use russh_sftp::protocol::OpenFlags;
+use tokio::io::AsyncReadExt;
 
 use super::super::dto::request_dto::{
-    SftpCanonicalizeRequest, SftpDownloadRequest, SftpListRequest, SftpMkdirRequest,
-    SftpRemoveRequest, SftpRenameRequest, SftpUploadRequest,
+    SftpAppendRequest, SftpCanonicalizeRequest, SftpDownloadRequest, SftpListRequest,
+    SftpMkdirRequest, SftpReadRequest, SftpRemoveRequest, SftpRenameRequest, SftpUploadRequest,
+    SftpWriteRequest,
 };
-use super::super::dto::response_dto::{FileEntryDto, SftpCanonicalizeResponse, SftpListResponse};
+use super::super::dto::response_dto::{
+    FileEntryDto, SftpCanonicalizeResponse, SftpListResponse, SftpReadResponse,
+};
 use crate::adapter::port::ssh::RusshSessionPort;
 
 /// 拼接远程路径（POSIX 分隔符，容忍 base 末尾的 `/`）
@@ -35,6 +39,11 @@ fn join_remote(base: &str, name: &str) -> String {
 /// 上传流式拷贝的写入模式：不存在则创建、可写、存在则截断
 fn write_flags() -> OpenFlags {
     OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE
+}
+
+/// 追加流的写入模式：不存在则创建、可写、写至末尾
+fn append_flags() -> OpenFlags {
+    OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::APPEND
 }
 
 /// SFTP 网关（无状态，仅持有 SSH 会话端口）
@@ -235,6 +244,145 @@ impl SftpGateway {
         let _ = sftp.close().await;
         Ok(())
     }
+
+    /// 读取远程文件文本内容（限量读：最多读 max_bytes 字节，超限截断）
+    ///
+    /// `size` 取自 metadata（文件总大小，未截断前）；`truncated` 以
+    /// `size > 实际读到的字节数` 判定。二进制内容按 UTF-8 容错解码
+    /// （非法字节替换为 U+FFFD），由上层技能（不写二进制文件）兜底识别。
+    pub async fn read_file(&self, req: &SftpReadRequest) -> Result<SftpReadResponse> {
+        let sftp = self.open_sftp(&req.connection_id).await?;
+
+        let metadata = sftp.metadata(req.path.clone()).await.with_context(|| {
+            format!(
+                "读取远程文件元数据失败 connectionId={} path={}",
+                req.connection_id, req.path
+            )
+        })?;
+        let size = metadata.size.unwrap_or(0);
+
+        let mut file = sftp.open(req.path.clone()).await.with_context(|| {
+            format!(
+                "打开远程文件失败 connectionId={} path={}",
+                req.connection_id, req.path
+            )
+        })?;
+
+        // 限量读：take(max_bytes) 防止大文件整体载入内存
+        let mut buf = Vec::new();
+        tokio::io::copy(&mut (&mut file).take(req.max_bytes), &mut buf)
+            .await
+            .with_context(|| {
+                format!(
+                    "读取远程文件内容失败 connectionId={} path={}",
+                    req.connection_id, req.path
+                )
+            })?;
+
+        file.close().await.with_context(|| {
+            format!("关闭远程文件失败 connectionId={} path={}", req.connection_id, req.path)
+        })?;
+        let _ = sftp.close().await;
+
+        Ok(SftpReadResponse {
+            content: String::from_utf8_lossy(&buf).into_owned(),
+            size,
+            truncated: size > buf.len() as u64,
+        })
+    }
+
+    /// 覆盖写远程文件内容（不存在则创建；父目录按 mkdir -p 语义创建）
+    pub async fn write_file(&self, req: &SftpWriteRequest) -> Result<()> {
+        let sftp = self.open_sftp(&req.connection_id).await?;
+        ensure_remote_parent_dir(&sftp, &req.remote_path).await?;
+
+        let mut file = sftp
+            .open_with_flags(req.remote_path.clone(), write_flags())
+            .await
+            .with_context(|| {
+                format!(
+                    "打开远程文件失败 connectionId={} remote={}",
+                    req.connection_id, req.remote_path
+                )
+            })?;
+        tokio::io::AsyncWriteExt::write_all(&mut file, req.content.as_bytes())
+            .await
+            .with_context(|| {
+                format!(
+                    "写入远程文件失败 connectionId={} remote={}",
+                    req.connection_id, req.remote_path
+                )
+            })?;
+        file.close().await.with_context(|| {
+            format!(
+                "关闭远程文件失败 connectionId={} remote={}",
+                req.connection_id, req.remote_path
+            )
+        })?;
+        let _ = sftp.close().await;
+        Ok(())
+    }
+
+    /// 追加写远程文件内容（不存在则创建；写至末尾；父目录按 mkdir -p 语义创建）
+    pub async fn append_file(&self, req: &SftpAppendRequest) -> Result<()> {
+        let sftp = self.open_sftp(&req.connection_id).await?;
+        ensure_remote_parent_dir(&sftp, &req.remote_path).await?;
+
+        let mut file = sftp
+            .open_with_flags(req.remote_path.clone(), append_flags())
+            .await
+            .with_context(|| {
+                format!(
+                    "打开远程文件失败 connectionId={} remote={}",
+                    req.connection_id, req.remote_path
+                )
+            })?;
+        tokio::io::AsyncWriteExt::write_all(&mut file, req.content.as_bytes())
+            .await
+            .with_context(|| {
+                format!(
+                    "追加远程文件失败 connectionId={} remote={}",
+                    req.connection_id, req.remote_path
+                )
+            })?;
+        file.close().await.with_context(|| {
+            format!(
+                "关闭远程文件失败 connectionId={} remote={}",
+                req.connection_id, req.remote_path
+            )
+        })?;
+        let _ = sftp.close().await;
+        Ok(())
+    }
+}
+
+/// 确保远程父目录存在（mkdir -p 语义：逐段创建，段已存在则忽略错误）
+///
+/// 绝对路径保留前导 `/`逐段创建（`/a/b/c.txt` → 依次创建 `/a`、`/a/b`）；
+/// 相对路径按 SFTP 会话默认目录（用户主目录）逐段创建；
+/// 无父目录（裸文件名）或父目录为根时不创建。
+async fn ensure_remote_parent_dir(sftp: &SftpSession, remote_path: &str) -> Result<()> {
+    let Some(idx) = remote_path.rfind('/') else {
+        return Ok(());
+    };
+    let parent = &remote_path[..idx];
+    let absolute = parent.starts_with('/');
+
+    let mut current = String::new();
+    for segment in parent.split('/') {
+        if segment.is_empty() {
+            // 跳过前导 `/` 与连续 `//` 产生的空段
+            continue;
+        }
+        current = if current.is_empty() && absolute {
+            // 首段：绝对路径需带回前导斜杠（join_remote 会 trim 掉 base 末尾的 `/`）
+            format!("/{segment}")
+        } else {
+            join_remote(&current, segment)
+        };
+        create_dir_ignore_exists(sftp, &current).await?;
+    }
+    Ok(())
 }
 
 /// DirEntry → 传输 DTO（路径基于已规范化的目录拼接）

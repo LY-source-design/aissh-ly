@@ -12,6 +12,7 @@ use std::sync::Arc;
 use domain::agent::service::armory::event::{AgentEvent, AgentEventKind};
 use domain::agent::service::armory::runner::AgentEventStream;
 use domain::agent::service::context::{ContextService, MileStoneTracker, SessionMemoryRepository};
+use domain::agent::service::intent::IntentService;
 use domain::agent::{AgentRegistry, MemoryMessage, SessionMeta};
 use domain::framework::chain_of_responsibility::{
     NodeRegistry, StrategyHandler, StrategyRouter, panic_handler,
@@ -41,6 +42,9 @@ pub struct AIAgentReActService {
     /// 长期记忆 + 里程碑快照仓储（注入 ReActContext.memory_repo，
     /// RootNode 加载 / AiCallNode 持久化 / MileStoneProvider 兜底共用）
     memory_repo: Arc<dyn SessionMemoryRepository>,
+    /// 意图识别服务（注入 ReActContext.intent_service，AiCallNode 富化前分类 +
+    /// 工具结果反馈回路共用；None 表示未装配意图子系统）
+    intent_service: Option<Arc<IntentService>>,
     #[allow(unused)]
     node_registry: Arc<NodeRegistry<ReActRequest, ReActContext, AgentEventStream>>,
     root: Arc<dyn StrategyRouter<ReActRequest, ReActContext, AgentEventStream>>,
@@ -52,6 +56,7 @@ impl AIAgentReActService {
         context_service: Arc<ContextService>,
         milestone_tracker: Arc<MileStoneTracker>,
         memory_repo: Arc<dyn SessionMemoryRepository>,
+        intent_service: Option<Arc<IntentService>>,
     ) -> Self {
         let node_registry = Arc::new(NodeRegistry::<
             ReActRequest,
@@ -75,6 +80,7 @@ impl AIAgentReActService {
             context_service,
             milestone_tracker,
             memory_repo,
+            intent_service,
             node_registry,
             root,
         }
@@ -147,6 +153,7 @@ impl AIAgentReActService {
             self.context_service.clone(),
             self.milestone_tracker.clone(),
             self.memory_repo.clone(),
+            self.intent_service.clone(),
         );
 
         // 必须经 StrategyHandler::apply 进入责任链：

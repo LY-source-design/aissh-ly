@@ -16,6 +16,7 @@ use domain::agent::service::context::{
     ContextMessage, ContextService, MemoryMessage, MileStoneEntry, MileStoneTracker,
     SessionMemoryRepository,
 };
+use domain::agent::service::intent::{IntentResult, IntentService};
 use parking_lot::Mutex;
 
 /// 历史消息中的工具调用信息（参数 + 结果）
@@ -79,8 +80,10 @@ fn earliest_reasoning_mark(text: &str) -> Option<(usize, ReasoningMark)> {
 /// - 思考态中仅 `[reasoning]Summary("...")` 能切回可见态，其余内容全部丢弃。
 ///
 /// 用于：
-/// 1. `merge_event_into_turn`：StreamChunk 入库前剥离（混合 chunk 的思考段不再漏过）；
-/// 2. `mem_to_ctx`：模型上下文加载时兜底清洗（覆盖存量 DB 行中残留的思考标记）。
+/// 1. `strip_history_reasoning`：AiCallNode 喂模型前清洗（trim_history 剪裁之前），
+///    剥离 assistant 正文行的思考段，保证模型上下文不含思考标记；
+/// 2. `hist_to_entry`：里程碑检测前对 assistant 文本行剥离
+///    （防思考内容误触发错误关键词、污染证据）。
 pub fn strip_reasoning_segments(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
@@ -164,7 +167,9 @@ fn push_trace(turn: &mut Vec<HistoryMessage>, ev: &AgentEvent) {
 /// 把一个 AgentEvent 按语义合并进本轮消息数组（聚合语义）。
 ///
 /// - `StreamChunk` → 正文文本追加到末尾 assistant 纯文本行；无则新建
-///                   （一轮回答只落 1 行；思考段经标记切分剥离后入库）
+///                   （一轮回答只落 1 行；思考段以标记形式原样保留在正文行内落库，
+///                   供前端历史回放渲染「思考过程」卡；喂模型前的清洗见
+///                   `strip_history_reasoning`）
 /// - `ToolCall`    → 新建 assistant 行（tool_name + tool_args）
 /// - `ToolResult`  → 新建 tool 行（tool_name + tool_result）
 /// - `Error`       → 落展示 trace 行（前端回放为红色错误条，与实时流 sink 一致）
@@ -203,13 +208,9 @@ pub fn merge_event_into_turn(turn: &mut Vec<HistoryMessage>, ev: &AgentEvent) {
             let Some(text) = ev.content.as_deref().filter(|s| !s.is_empty()) else {
                 return;
             };
-            // 剥离思考段（标记切分而非整体前缀匹配，混合 chunk 的思考不再漏过）；
-            // 纯思考片段清洗后为空，直接不入历史
-            let visible = strip_reasoning_segments(text);
-            if visible.is_empty() {
-                return;
-            }
-            let text = visible.as_str();
+            // 思考标记原样保留（[reasoning-delta] / [reasoning] /
+            // [reasoning]Summary 由 agent_decorator 包装产生）：落库行携带标记，
+            // 供前端历史回放渲染「思考过程」卡；模型口径清洗见 strip_history_reasoning
             // 只看最后一条非 trace 行：trace 行是展示用的旁路数据，
             // 不应打断根正文的聚合（否则子代理事件会把一段回复拆成多行）
             let extend_idx = turn
@@ -481,9 +482,9 @@ mod tests {
         assert_eq!(turn[3].message.as_deref(), Some("结果如上"));
     }
 
-    /// reasoning 片段不入历史
+    /// reasoning 标记原样保留在正文行内（供前端历史回放渲染「思考过程」卡）
     #[test]
-    fn merge_drops_reasoning() {
+    fn merge_keeps_reasoning_markers_for_display() {
         let mut turn = Vec::new();
         for e in [
             ev(AgentEventKind::StreamChunk, Some("[reasoning]思考中")),
@@ -493,12 +494,15 @@ mod tests {
             merge_event_into_turn(&mut turn, &e);
         }
         assert_eq!(turn.len(), 1);
-        assert_eq!(turn[0].message.as_deref(), Some("答案"));
+        assert_eq!(
+            turn[0].message.as_deref(),
+            Some("[reasoning]思考中[reasoning-delta]继续答案")
+        );
     }
 
-    /// 混合 chunk（可见文本 + 思考段）只保留可见前缀
+    /// 混合 chunk（可见文本 + 思考段）原样保留（标记由前端解析 / 喂模型前清洗）
     #[test]
-    fn merge_strips_reasoning_in_mixed_chunk() {
+    fn merge_keeps_reasoning_in_mixed_chunk() {
         let mut turn = Vec::new();
         for e in [
             ev(AgentEventKind::StreamChunk, Some("可见文本[reasoning-delta]思考内容")),
@@ -508,7 +512,10 @@ mod tests {
             merge_event_into_turn(&mut turn, &e);
         }
         assert_eq!(turn.len(), 1);
-        assert_eq!(turn[0].message.as_deref(), Some("可见文本ab"));
+        assert_eq!(
+            turn[0].message.as_deref(),
+            Some("可见文本[reasoning-delta]思考内容[reasoning]旧格式思考a[reasoning]Summary(\"摘要\")b")
+        );
     }
 
     /// strip_reasoning_segments：与前端 routeTokenContent 同语义的状态机
@@ -534,9 +541,9 @@ mod tests {
         assert_eq!(strip_reasoning_segments("a[reasoning]Summary(\"未闭合"), "a");
     }
 
-    /// mem_to_ctx：模型口径兜底清洗正文中的思考标记（覆盖存量 DB 行）
+    /// mem_to_ctx：正文原样透传（思考标记剥离已移至 strip_history_reasoning）
     #[test]
-    fn mem_to_ctx_strips_reasoning_in_content() {
+    fn mem_to_ctx_passes_content_through() {
         let m = MemoryMessage {
             role: "assistant".into(),
             content: "正文[reasoning-delta]思考尾巴".into(),
@@ -546,8 +553,7 @@ mod tests {
             message_id: None,
             created_at: None,
         };
-        let ctx = mem_to_ctx(&m);
-        assert_eq!(ctx.content, "正文");
+        assert_eq!(mem_to_ctx(&m).content, "正文[reasoning-delta]思考尾巴");
         // 工具结果分支不受影响
         let m2 = MemoryMessage {
             role: "tool".into(),
@@ -559,6 +565,96 @@ mod tests {
             created_at: None,
         };
         assert_eq!(mem_to_ctx(&m2).content, "结果[reasoning-delta]");
+    }
+
+    /// strip_history_reasoning：只清洗 assistant 文本行，纯思考行整行丢弃
+    #[test]
+    fn strip_history_reasoning_strips_assistant_and_drops_empty() {
+        let history = vec![
+            MemoryMessage {
+                role: "user".into(),
+                content: "[reasoning-delta]用户原文".into(),
+                tool_name: None,
+                tool_args: None,
+                tool_result: None,
+                message_id: None,
+                created_at: None,
+            },
+            MemoryMessage {
+                role: "assistant".into(),
+                content: "答案[reasoning-delta]思考尾巴".into(),
+                tool_name: None,
+                tool_args: None,
+                tool_result: None,
+                message_id: None,
+                created_at: None,
+            },
+            MemoryMessage {
+                role: "assistant".into(),
+                content: "[reasoning]纯思考".into(),
+                tool_name: None,
+                tool_args: None,
+                tool_result: None,
+                message_id: None,
+                created_at: None,
+            },
+            MemoryMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_name: Some("t".into()),
+                tool_args: Some("{\"x\":\"[reasoning-delta]\"}".into()),
+                tool_result: None,
+                message_id: None,
+                created_at: None,
+            },
+            MemoryMessage {
+                role: "tool".into(),
+                content: String::new(),
+                tool_name: Some("t".into()),
+                tool_args: None,
+                tool_result: Some("结果[reasoning-delta]".into()),
+                message_id: None,
+                created_at: None,
+            },
+        ];
+        let out = strip_history_reasoning(&history);
+        assert_eq!(out.len(), 4, "纯思考 assistant 行被丢弃");
+        assert_eq!(out[0].role, "user");
+        assert_eq!(out[0].content, "[reasoning-delta]用户原文", "user 行不剥");
+        assert_eq!(out[1].role, "assistant");
+        assert_eq!(out[1].content, "答案", "assistant 混合行剥离思考段");
+        assert_eq!(
+            out[2].tool_args.as_deref(),
+            Some("{\"x\":\"[reasoning-delta]\"}"),
+            "tool_call 行原样保留"
+        );
+        assert_eq!(
+            out[3].tool_result.as_deref(),
+            Some("结果[reasoning-delta]"),
+            "tool 行原样保留"
+        );
+    }
+
+    /// hist_to_entry：assistant 文本行剥离思考标记（防误触发 ToolError 里程碑），user 行原样
+    #[test]
+    fn hist_to_entry_strips_reasoning_for_assistant() {
+        let h = HistoryMessage {
+            role: "assistant".into(),
+            message: Some("可见[reasoning-delta]思考".into()),
+            tool_info: None,
+            message_id: None,
+        };
+        assert_eq!(hist_to_entry(&h).message.as_deref(), Some("可见"));
+        let u = HistoryMessage {
+            role: "user".into(),
+            message: Some("[reasoning-delta]用户原文".into()),
+            tool_info: None,
+            message_id: None,
+        };
+        assert_eq!(
+            hist_to_entry(&u).message.as_deref(),
+            Some("[reasoning-delta]用户原文")
+        );
     }
 
     /// 无 StreamChunk 的轮不产生模型历史行（CompletionCall 仅落展示 trace 行）
@@ -618,9 +714,9 @@ mod tests {
 /// - 有 tool_args  → content="[tool_call {name}] {args}"
 /// - 否则         → content=content
 ///
-/// 模型口径兜底清洗：正文分支经 `strip_reasoning_segments` 剥离思考标记，
-/// 覆盖存量 DB 行中残留的 `[reasoning*]` 段（入库侧 `merge_event_into_turn`
-/// 已做同口径清洗，此处为双保险）。
+/// 模型口径清洗已移至 `strip_history_reasoning`（AiCallNode 在 trim_history
+/// 剪裁之前调用，见其文档）：本函数只做 tool 退化 + 字段平移，正文原样透传
+/// （思考标记的剥离由清洗步统一负责）。
 pub fn mem_to_ctx(m: &MemoryMessage) -> ContextMessage {
     let content = if let Some(r) = &m.tool_result {
         r.clone()
@@ -631,13 +727,41 @@ pub fn mem_to_ctx(m: &MemoryMessage) -> ContextMessage {
             a
         )
     } else {
-        strip_reasoning_segments(&m.content)
+        m.content.clone()
     };
     ContextMessage {
         role: m.role.clone(),
         content,
         message_id: m.message_id.clone(),
     }
+}
+
+/// 模型口径清洗：剥离历史记忆中 assistant 正文行的思考段；
+/// 清洗后为空的 assistant 文本行（纯思考轮次）整行丢弃，
+/// 与改造前「纯思考片段不入历史」的模型历史形态保持一致。
+///
+/// 只清洗 assistant 文本行（无 tool_args/tool_result）：
+/// reasoning 标记由 agent_decorator 包装模型输出产生，user/system/tool 行
+/// 不可能携带；用户原文若含标记字样不做截断，避免误伤；工具参数/结果
+/// 可能合法包含标记字样文本，原样保留。
+///
+/// 清洗时机对齐设计原则：AiCallNode 在 trim_history 剪裁之前调用
+/// （见 ai_call_node::do_apply 第 2 步），保证进入 token 预算计算与
+/// rig history 的内容不含思考标记——思考过程只落库展示，绝不进入模型上下文。
+pub fn strip_history_reasoning(history: &[MemoryMessage]) -> Vec<MemoryMessage> {
+    history
+        .iter()
+        .filter_map(|m| {
+            if m.role != "assistant" || m.tool_args.is_some() || m.tool_result.is_some() {
+                return Some(m.clone());
+            }
+            let content = strip_reasoning_segments(&m.content);
+            if content.is_empty() {
+                return None;
+            }
+            Some(MemoryMessage { content, ..m.clone() })
+        })
+        .collect()
 }
 
 /// 本轮 HistoryMessage → 持久化 MemoryMessage（tool_info 三字段平移）
@@ -662,6 +786,12 @@ pub fn hist_to_mem(h: &HistoryMessage) -> MemoryMessage {
 ///
 /// 规则对齐 ai_call_node::entry_from_event：assistant.tool_info→tool_name+tool_args；
 /// tool.tool_info→tool_name+tool_result；其余保留 message。
+///
+/// assistant 文本行（无 tool_info）的 message 先经 `strip_reasoning_segments`
+/// 剥离思考段：`match_assistant` 对 assistant 文本含错误关键词即触发 ToolError
+/// 里程碑，`build_evidence` 取 message 截断 200 字——思考内容（如模型自述
+/// "上次 failed"）会误触发并污染证据。user 行不剥（用户原文含标记字样是
+/// 字面内容）；tool 行由 tool_info 分支承载，不涉及。
 pub fn hist_to_entry(h: &HistoryMessage) -> MileStoneEntry {
     let mut e = MileStoneEntry {
         role: h.role.clone(),
@@ -672,6 +802,8 @@ pub fn hist_to_entry(h: &HistoryMessage) -> MileStoneEntry {
         e.tool_name = t.tool_name.clone();
         e.tool_args = t.tool_args.clone();
         e.tool_result = t.tool_result.clone();
+    } else if h.role == "assistant" {
+        e.message = e.message.as_deref().map(strip_reasoning_segments);
     }
     e
 }
@@ -684,12 +816,15 @@ pub fn hist_to_entry(h: &HistoryMessage) -> MileStoneEntry {
 /// - `context_service`：domain 业务层上下文处理服务（AiCallNode 调 build_prompt_context 富化、trim_history 剪裁）
 /// - `milestone_tracker`：里程碑跟踪器（AiCallNode 每轮 detect 写入，MileStoneProvider 读取注入 prompt）
 /// - `memory_repo`：长期记忆 + 里程碑快照仓储（RootNode 加载、AiCallNode 持久化、MileStoneProvider 兜底加载共用）
-/// - `history_memory`：RootNode 从仓储加载的结构化历史记忆（最近 30 条，ContextMessage 形态），
-///   AiCallNode 只读用于 trim_history 剪裁后喂 rig（run_stream_with_history）
+/// - `history_memory`：RootNode 从仓储加载的结构化历史记忆（最近 30 条，MemoryMessage
+///   原样形态，含思考标记），AiCallNode 喂模型前经 `strip_history_reasoning` 清洗
+///   + `mem_to_ctx` 映射，再 trim_history 剪裁喂 rig（run_stream_with_history）
 /// - `current_turn_messages`：本轮消息数组（RootNode 写入用户原信息富化前；
 ///   AiCallNode 写入流式片段聚合的 ai 回复含工具调用），供里程碑检测与持久化追加使用
 /// - `enriched_message`：经 AiCallNode 富化后的最终消息
 /// - `inner_stream`：AiCallNode 调 runner.run_stream() 拿到的事件流，UserFeedbackNode 取出做后处理
+/// - `intent_service`：意图识别服务（None 表示未装配意图子系统；AiCallNode 富化前调 classify）
+/// - `current_intent`：本轮分类出的当前意图（AiCallNode 写入，反馈回路读取并回写重分类结果）
 /// - `data_objects`：节点间任意 KV 透传扩展槽
 pub struct ReActContext {
     pub runner: Arc<dyn AgentRunner + Send + Sync>,
@@ -703,14 +838,19 @@ pub struct ReActContext {
     /// 长期记忆 + 里程碑快照仓储（RootNode 加载 / AiCallNode 持久化 / Provider 兜底共用）
     pub memory_repo: Arc<dyn SessionMemoryRepository>,
 
-    /// 历史记忆：RootNode 加载的结构化历史（最近 30 条，ContextMessage 形态），AiCallNode 只读剪裁喂 rig
-    pub history_memory: Vec<ContextMessage>,
+    /// 历史记忆：RootNode 加载的结构化历史（最近 30 条，MemoryMessage 原样形态，
+    /// 含思考标记）；AiCallNode 喂模型前经 `strip_history_reasoning` 清洗 + `mem_to_ctx` 映射
+    pub history_memory: Vec<MemoryMessage>,
     /// 富化后的最终消息（AiCallNode 写入，UserFeedbackNode 可读）
     pub enriched_message: Option<String>,
     /// 剪裁后的历史消息（AiCallNode 写入，留白扩展）
     pub pruned_history: Vec<String>,
     /// AiCallNode 从 runner.run_stream() 拿到的原始事件流
     pub inner_stream: Option<AgentEventStream>,
+    /// 意图识别服务（None 表示未装配意图子系统：跳过分类与反馈回路，不影响主流程）
+    pub intent_service: Option<Arc<IntentService>>,
+    /// 本轮分类出的当前意图（AiCallNode 富化前写入；反馈回路读取，重分类时回写）
+    pub current_intent: Arc<Mutex<Option<IntentResult>>>,
     /// 本轮消息数组（RootNode 初始化为含用户原信息，AiCallNode 持续追加 ai 回复片段）
     pub current_turn_messages: Arc<Mutex<Vec<HistoryMessage>>>,
     /// 节点间扩展槽（弱类型）
@@ -725,6 +865,7 @@ impl ReActContext {
         context_service: Arc<ContextService>,
         milestone_tracker: Arc<MileStoneTracker>,
         memory_repo: Arc<dyn SessionMemoryRepository>,
+        intent_service: Option<Arc<IntentService>>,
     ) -> Self {
         Self {
             runner,
@@ -737,6 +878,8 @@ impl ReActContext {
             enriched_message: None,
             pruned_history: Vec::new(),
             inner_stream: None,
+            intent_service,
+            current_intent: Arc::new(Mutex::new(None)),
             current_turn_messages: Arc::new(Mutex::new(Vec::new())),
             data_objects: HashMap::new(),
         }
@@ -749,6 +892,12 @@ impl ReActContext {
 
     pub fn with_event_sink(mut self, sink: Arc<dyn AgentEventSink>) -> Self {
         self.event_sink = sink;
+        self
+    }
+
+    /// 装配意图识别服务（None 表示跳过分类与反馈回路）
+    pub fn with_intent_service(mut self, intent_service: Option<Arc<IntentService>>) -> Self {
+        self.intent_service = intent_service;
         self
     }
 }

@@ -4,6 +4,7 @@
 //! 通过 enrich 方法对原始消息做前缀注入等富化处理。
 //! ContextService 在 build_prompt_context 中按 order 降序调用各 provider。
 
+pub mod intent;
 pub mod milestone;
 pub mod system_info;
 

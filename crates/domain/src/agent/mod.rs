@@ -16,8 +16,13 @@ pub use service::config_service::AgentConfigService;
 pub use service::armory::{ArmoryDynamicContext, ArmoryFactory, ArmoryService, AgentEntry, AgentRegistry, AgentRunner};
 pub use service::armory::event::{AgentEvent, AgentEventKind, AgentKind};
 pub use service::context::{
-    ContextProvider, ContextService, EnrichContext, MemoryMessage, MileStoneProvider,
-    MileStoneTracker, SessionMemoryRepository, SessionMeta, SystemInfoContextProvider,
+    ContextProvider, ContextService, EnrichContext, IntentContextProvider, MemoryMessage,
+    MileStoneProvider, MileStoneTracker, SessionMemoryRepository, SessionMeta,
+    SystemInfoContextProvider,
+};
+pub use service::intent::{
+    IntentContextTracker, IntentResult, IntentService, IntentType, LLMIntentClassifier,
+    RuleIntentClassifier,
 };
 pub use model::valobj::prompt_context::PromptContextVO;
 pub use service::interaction::{

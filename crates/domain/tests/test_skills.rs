@@ -160,3 +160,38 @@ fn agent_level_skills_add_own_folder_on_top_of_common() {
         "sshDiagnosisAgent 未单独配置,应共享 module 级 common"
     );
 }
+
+/// 覆盖语义回归:sshFileAgent 仅挂自身隔离目录(不列 common),
+/// 应加载恰 3 个文件写入技能且不含任何 common 诊断技能
+#[test]
+fn file_agent_skills_isolated_to_own_folder() {
+    let config = load_yml("ssh-agent.yml");
+    let service = DefaultToolSkillsCreateService::new(SkillLoaderConfig::new(resources_dir()));
+
+    let file_agent = config
+        .module
+        .agents
+        .iter()
+        .find(|a| a.name == "sshFileAgent")
+        .expect("ssh-agent.yml 应包含 sshFileAgent");
+    let file_skills = service.build_skills(&file_agent.tool_skills_list);
+    assert_eq!(
+        file_skills.len(),
+        3,
+        "sshFileAgent 仅挂自身目录,应加载 3 个隔离技能(纯隔离,不继承 common)"
+    );
+    let names: Vec<&str> = file_skills.iter().map(|s| s.name.as_str()).collect();
+    for expected in [
+        "file-write-sop",
+        "config-file-edit",
+        "file-write-safety-checklist",
+    ] {
+        assert!(names.contains(&expected), "sshFileAgent 应含隔离技能 {expected}");
+    }
+    for unexpected in ["ssh-diagnosis", "linux-health-check", "disk-cleanup"] {
+        assert!(
+            !names.contains(&unexpected),
+            "sshFileAgent 为纯隔离挂载,不应包含 common 技能 {unexpected}"
+        );
+    }
+}

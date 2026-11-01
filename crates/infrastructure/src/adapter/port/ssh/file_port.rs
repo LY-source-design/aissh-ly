@@ -8,13 +8,14 @@ use std::sync::Arc;
 use anyhow::Result;
 use async_trait::async_trait;
 
-use domain::ssh::entity::FileEntry;
+use domain::ssh::entity::{FileContent, FileEntry};
 use domain::ssh::port::SshFilePort;
 
 use crate::gateway::SftpGateway;
 use crate::gateway::dto::request_dto::{
-    SftpCanonicalizeRequest, SftpDownloadRequest, SftpListRequest, SftpMkdirRequest,
-    SftpRemoveRequest, SftpRenameRequest, SftpUploadRequest,
+    SftpAppendRequest, SftpCanonicalizeRequest, SftpDownloadRequest, SftpListRequest,
+    SftpMkdirRequest, SftpReadRequest, SftpRemoveRequest, SftpRenameRequest, SftpUploadRequest,
+    SftpWriteRequest,
 };
 use crate::gateway::dto::response_dto::FileEntryDto;
 
@@ -144,6 +145,49 @@ impl SshFilePort for RusshFilePort {
             .create_dir(&SftpMkdirRequest {
                 connection_id: connection_id.to_string(),
                 path: path.to_string(),
+            })
+            .await
+    }
+
+    async fn read_file(
+        &self,
+        connection_id: &str,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<FileContent> {
+        let response = self
+            .gateway
+            .read_file(&SftpReadRequest {
+                connection_id: connection_id.to_string(),
+                path: path.to_string(),
+                max_bytes,
+            })
+            .await?;
+        // path 由 domain 服务预先 canonicalize 后传入，原样回填实体
+        Ok(FileContent {
+            path: path.to_string(),
+            content: response.content,
+            size: response.size,
+            truncated: response.truncated,
+        })
+    }
+
+    async fn write_file(&self, connection_id: &str, path: &str, content: &str) -> Result<()> {
+        self.gateway
+            .write_file(&SftpWriteRequest {
+                connection_id: connection_id.to_string(),
+                remote_path: path.to_string(),
+                content: content.to_string(),
+            })
+            .await
+    }
+
+    async fn append_file(&self, connection_id: &str, path: &str, content: &str) -> Result<()> {
+        self.gateway
+            .append_file(&SftpAppendRequest {
+                connection_id: connection_id.to_string(),
+                remote_path: path.to_string(),
+                content: content.to_string(),
             })
             .await
     }

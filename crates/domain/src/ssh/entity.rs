@@ -221,3 +221,16 @@ pub struct FileEntry {
     /// 权限位（原始 mode；远程未提供时为 None）
     pub permissions: Option<u32>,
 }
+
+/// 远程文件内容实体（SFTP 内容读取，供 AI 文件工具 readFile 使用）
+#[derive(Debug, Clone)]
+pub struct FileContent {
+    /// 规范化绝对路径
+    pub path: String,
+    /// 读取到的文本内容（超过 max_bytes 时截断）
+    pub content: String,
+    /// 远程文件总大小（字节，未截断前的完整大小）
+    pub size: u64,
+    /// 内容是否因超过 max_bytes 被截断
+    pub truncated: bool,
+}

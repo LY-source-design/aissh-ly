@@ -4,7 +4,7 @@
 //!
 //! 初始化内容：
 //! 1. 利用责任链多线程数据加载能力，并行从 SessionMemoryRepository 加载：
-//!    - 历史记忆：最近 30 条结构化长期记忆（MemoryMessage → ContextMemory），写入 ctx.history_memory
+//!    - 历史记忆：最近 30 条结构化长期记忆（MemoryMessage 原样，含思考标记；模型口径清洗在 AiCallNode），写入 ctx.history_memory
 //!    - 里程碑快照：全量里程碑，回填 milestone_tracker 内存（幂等，冷启动恢复）
 //!    主线程等待 join 完成后再路由到下一节点。
 //! 2. 写入会话元数据（首轮落归属+标题：取用户首个问题前缀截断；后续轮仅刷新活跃时间）。
@@ -20,7 +20,7 @@ use domain::framework::chain_of_responsibility::{
 use domain::impl_strategy_handler_for_multi_thread_router;
 use parking_lot::Mutex;
 
-use crate::context::{mem_to_ctx, HistoryMessage, ReActContext};
+use crate::context::{HistoryMessage, ReActContext};
 use crate::request::ReActRequest;
 
 /// 每会话加载的历史记忆条数上限
@@ -104,7 +104,7 @@ impl MultiThreadStrategyRouter<ReActRequest, ReActContext, AgentEventStream> for
         // 加载失败时保持空列表（语义上"没有历史"而非"加载出错"），供 AiCallNode 剪裁喂 rig
         ctx.history_memory = Vec::new();
         match mem_res {
-            Ok(v) => ctx.history_memory.extend(v.iter().map(mem_to_ctx)),
+            Ok(v) => ctx.history_memory.extend(v),
             Err(e) => tracing::warn!(
                 "[ReAct:RootNode] 加载历史记忆失败,session_id={}: {}",
                 sid,

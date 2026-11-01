@@ -5,9 +5,9 @@
 
 use async_trait::async_trait;
 
-use crate::ssh::entity::FileEntry;
+use crate::ssh::entity::{FileContent, FileEntry};
 
-/// SSH 文件管理端口：列目录 / 路径规范化 / 上传 / 下载 / 删除 / 重命名 / 新建目录
+/// SSH 文件管理端口：列目录 / 路径规范化 / 上传 / 下载 / 删除 / 重命名 / 新建目录 / 内容读写
 #[async_trait]
 pub trait SshFilePort: Send + Sync {
     /// 列目录，返回（规范化绝对路径, 条目列表）
@@ -62,4 +62,28 @@ pub trait SshFilePort: Send + Sync {
 
     /// 新建远程目录
     async fn create_dir(&self, connection_id: &str, path: &str) -> anyhow::Result<()>;
+
+    /// 读取远程文件文本内容（超过 max_bytes 截断，truncated 标记）
+    async fn read_file(
+        &self,
+        connection_id: &str,
+        path: &str,
+        max_bytes: u64,
+    ) -> anyhow::Result<FileContent>;
+
+    /// 覆盖写远程文件（不存在则创建；父目录不存在由调用方或实现负责创建）
+    async fn write_file(
+        &self,
+        connection_id: &str,
+        path: &str,
+        content: &str,
+    ) -> anyhow::Result<()>;
+
+    /// 追加写远程文件（不存在则创建；写至末尾）
+    async fn append_file(
+        &self,
+        connection_id: &str,
+        path: &str,
+        content: &str,
+    ) -> anyhow::Result<()>;
 }
