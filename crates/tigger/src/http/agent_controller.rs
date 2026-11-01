@@ -27,8 +27,10 @@ use axum::{
     Json, Router,
 };
 use agent_runtime::{AIAgentReActService, ReActRequest};
-use domain::agent::{AgentEvent, AgentEventKind, AgentKind, AgentRegistry, ArmoryFactory, WaiterService};
-use domain::ssh::{SshConnectionService, SshFileService, SshTerminalService};
+use domain::agent::{
+    AgentEvent, AgentEventKind, AgentKind, AgentRegistry, ArmoryFactory, WaiterService,
+};
+use domain::ssh::{GuardMode, GuardModeStore, SshConnectionService, SshFileService, SshTerminalService};
 use futures::StreamExt;
 
 use crate::http::dto::*;
@@ -61,6 +63,21 @@ pub struct AppState {
     pub waiter_service: Arc<WaiterService>,
     /// 前端交互连接中心（WebSocket，实现 UiChoiceChannel）
     pub ui_socket_hub: Arc<UiSocketHub>,
+    /// 会话级命令拦截模式暂存（前端 chat 请求上传 guardMode，按 sessionId 覆盖写）
+    pub guard_mode_store: Arc<GuardModeStore>,
+}
+
+/// 应用前端上传的命令拦截模式(chat/chat_stream 共用)
+///
+/// 未提供/空串:不写入,读取时按缺省 `Rules`;非法值:告警并忽略(同样按 Rules)。
+fn apply_guard_mode(state: &AppState, session_id: &str, guard_mode: Option<&str>) {
+    if let Some(m) = guard_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        match m.parse::<GuardMode>() {
+            Ok(mode) => state.guard_mode_store.set(session_id, mode),
+            Err(e) => tracing::warn!("[chat] guardMode 非法值: {m},已忽略(按缺省 rules): {e}"),
+        }
+    }
+    // 未提供/空串:不写入,读取时按缺省 rules
 }
 
 // ============================================================================
@@ -132,6 +149,9 @@ async fn chat(
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
+    // 命令拦截模式暂存(须早于 chat,保证 agent 运行期间 store 已就绪)
+    apply_guard_mode(&state, &session_id, req.guard_mode.as_deref());
+
     // 构造 ReAct 请求（经 agent_runtime 走 ReAct 链路封装，非流式直接调 runner.run）
     let react_req = ReActRequest::new(
         req.agent_id.clone(),
@@ -174,6 +194,9 @@ async fn chat_stream(
         .session_id
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    // 命令拦截模式暂存(须早于 chat_stream,保证 agent 运行期间 store 已就绪)
+    apply_guard_mode(&state, &session_id, req.guard_mode.as_deref());
 
     // 构造 ReAct 请求（经 agent_runtime 责任链：RootNode → AiCallNode → UserFeedbackNode）
     let react_req = ReActRequest::new(

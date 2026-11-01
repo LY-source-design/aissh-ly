@@ -24,6 +24,7 @@ http = { workspace = true }
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
 sse-stream = { workspace = true }
+regex = { workspace = true }
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }

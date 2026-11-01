@@ -18,7 +18,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::agent::service::interaction::{
-    ChooseRequest, ToolSessionId, UiChoiceChannel,
+    ChooseRequest, InteractionResult, ToolSessionId, UiChoiceChannel,
 };
 use crate::agent::service::waiter_service::WaiterService;
 
@@ -120,7 +120,7 @@ async fn execute(
 
     // 挂起等待用户选择(超时/连接关闭均返回结构化失败)
     match tokio::time::timeout(Duration::from_secs(CHOOSE_TIMEOUT_SECS), rx).await {
-        Ok(Ok(resp)) => {
+        Ok(Ok(InteractionResult::Choose(resp))) => {
             let idx = resp.selected_index;
             // 前端选择「其他」:回传下标为 options.len()(越界),并附带自定义内容;
             // 自定义内容非空时优先按自定义方案处理,不视为下标越界。
@@ -174,6 +174,19 @@ async fn execute(
             })
             .to_string(),
         )),
+        // 防御性分支:前端回传了非选择类交互结果(协议错乱),视为无效
+        Ok(Ok(_)) => {
+            waiter.cancel(&task_id);
+            Ok(ToolOutput::text(
+                json!({
+                    "success": false,
+                    "reason": "unexpected_result",
+                    "taskId": task_id,
+                    "message": "收到非预期的交互结果,未能取得方案选择,请重新发起方案选择。"
+                })
+                .to_string(),
+            ))
+        }
         Err(_) => {
             waiter.cancel(&task_id);
             Ok(ToolOutput::text(

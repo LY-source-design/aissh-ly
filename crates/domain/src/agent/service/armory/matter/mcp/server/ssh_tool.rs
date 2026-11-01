@@ -14,11 +14,17 @@
 //!   命令结束信号权威可靠,退出码随 marker 返回,超时由模型通过 timeoutSeconds 自选
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use rig::tool::{DynamicTool, ToolContext, ToolExecutionError, ToolOutput};
 use serde_json::json;
 
-use crate::ssh::service::SshTerminalService;
+use crate::agent::service::interaction::{
+    CommandApprovalRequest, InteractionResult, ToolSessionId, UiChoiceChannel,
+};
+use crate::agent::service::waiter_service::WaiterService;
+use crate::ssh::service::{CommandGuard, GuardMode, GuardModeStore, GuardVerdict, SshTerminalService};
+use uuid::Uuid;
 
 /// 工具名(对齐 Java 暴露给模型的方法名,降低提示词迁移成本)
 pub const SSH_EXECUTE_TOOL_NAME: &str = "executeCommand";
@@ -32,6 +38,9 @@ const ARG_TIMEOUT_SECONDS: &str = "timeoutSeconds";
 
 /// marker 版默认超时(毫秒):查看类命令 30s 足够
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+
+/// 命令审批等待的最长时长(秒):与 choose 对齐,超时视为拒绝,避免工具永久挂起
+const APPROVAL_TIMEOUT_SECS: u64 = 300;
 
 /// 构造 SSH executeCommand 动态工具（稳定轮询完成判定，旧版）
 ///
@@ -190,9 +199,17 @@ fn analyze_error(output: &str) -> &'static str {
 ///   确定结束，消除输出静默期误判；远程退出码随 marker 返回，success 以退出码为准；
 /// - 新增可选参数 `timeoutSeconds`：由模型按命令预计耗时自行决定（域层钳制 1~600s），
 ///   下载/解压/编译/安装等高耗时命令适当加大即可，无需拆分工具；
-/// - 工具名沿用 `executeCommand`（旧版构建器不再注册，对模型无感知）。
-pub fn build_ssh_execute_tool_v2(ssh: Arc<SshTerminalService>) -> DynamicTool {
-    let description = "执行shell命令。在指定的 SSH 终端会话上执行命令并返回输出。命令结束以唯一标记权威判定(可靠),并返回远程退出码。超时时间请按命令预计耗时自行设置:ls/cat/grep 等查看类用默认 30 秒即可;wget/tar/编译/安装等耗时命令适当加大(最大 600 秒)。超时后命令可能仍在远程继续执行。不支持 vim/top 等交互式命令。"
+/// - 工具名沿用 `executeCommand`（旧版构建器不再注册，对模型无感知）；
+/// - 执行前经命令守卫（[`CommandGuard`]）按 [`GuardModeStore`] 中当前会话的
+///   拦截模式判定，命中拦截策略时挂起等待前端人工审批（`waiter` + `ui` 承载）。
+pub fn build_ssh_execute_tool_v2(
+    ssh: Arc<SshTerminalService>,
+    guard: Arc<CommandGuard>,
+    mode_store: Arc<GuardModeStore>,
+    waiter: Arc<WaiterService>,
+    ui: Arc<dyn UiChoiceChannel>,
+) -> DynamicTool {
+    let description = "执行shell命令。在指定的 SSH 终端会话上执行命令并返回输出。命令结束以唯一标记权威判定(可靠),并返回远程退出码。超时时间请按命令预计耗时自行设置:ls/cat/grep 等查看类用默认 30 秒即可;wget/tar/编译/安装等耗时命令适当加大(最大 600 秒)。超时后命令可能仍在远程继续执行。不支持 vim/top 等交互式命令。部分命令需要用户在前端确认后才能执行。"
         .to_string();
 
     let parameters = json!({
@@ -218,9 +235,17 @@ pub fn build_ssh_execute_tool_v2(ssh: Arc<SshTerminalService>) -> DynamicTool {
         SSH_EXECUTE_TOOL_NAME,
         description,
         parameters,
-        move |_ctx: &mut ToolContext, args: serde_json::Value| {
+        move |ctx: &mut ToolContext, args: serde_json::Value| {
             let ssh = Arc::clone(&ssh);
-            Box::pin(async move { execute_with_marker(&ssh, &args).await })
+            let guard = Arc::clone(&guard);
+            let mode_store = Arc::clone(&mode_store);
+            let waiter = Arc::clone(&waiter);
+            let ui = Arc::clone(&ui);
+            // 会话标识在进入 async 前取出为 owned String,避免 future 借用 ctx
+            let chat_session_id = ctx.get::<ToolSessionId>().map(|s| s.0.clone());
+            Box::pin(async move {
+                execute_with_marker(&ssh, &guard, &mode_store, &waiter, ui.as_ref(), chat_session_id, &args).await
+            })
         },
     )
 }
@@ -230,8 +255,18 @@ pub fn build_ssh_execute_tool_v2(ssh: Arc<SshTerminalService>) -> DynamicTool {
 /// 错误处理对齐旧版:校验失败/会话不存在/执行异常均返回 `ToolOutput::text`
 /// 携带 success=false 的 JSON,不抛 ToolExecutionError(让模型看到结构化失败信息);
 /// 仅参数缺失这种调用方错误抛 invalid_args。
+///
+/// 命令守卫:会话存在校验之后、执行之前,按当前 chat 会话的拦截模式
+/// (缺失/非法按 `Rules`)对命令做危险判定;命中拦截策略时挂起等待前端
+/// 人工审批,批准才继续执行,拒绝/超时/渠道不可用均返回结构化失败。
+#[allow(clippy::too_many_arguments)]
 async fn execute_with_marker(
     ssh: &SshTerminalService,
+    guard: &CommandGuard,
+    mode_store: &GuardModeStore,
+    waiter: &WaiterService,
+    ui: &dyn UiChoiceChannel,
+    chat_session_id: Option<String>,
     args: &serde_json::Value,
 ) -> Result<ToolOutput, ToolExecutionError> {
     let session_id = args
@@ -270,6 +305,22 @@ async fn execute_with_marker(
             })
             .to_string(),
         ));
+    }
+
+    // 命令守卫:模式来源为本 chat 会话最近一次 chat 请求上传的 guardMode;
+    // 缺失/未写入按缺省 Rules
+    let mode = chat_session_id
+        .as_deref()
+        .and_then(|sid| mode_store.get(sid))
+        .unwrap_or(GuardMode::Rules);
+    if let GuardVerdict::Confirm { reason } = guard.check(mode, command) {
+        match confirm_command(waiter, ui, chat_session_id.as_deref(), command, &reason, mode).await {
+            // 用户批准,继续执行
+            Ok(true) => {}
+            // 用户拒绝/超时/连接关闭/渠道不可用:不执行,向模型返回结构化失败
+            Ok(false) => return Ok(reject_output(command, "用户拒绝执行该命令")),
+            Err(msg) => return Ok(reject_output(command, &msg)),
+        }
     }
 
     // 执行命令(marker 完成判定)
@@ -319,6 +370,74 @@ async fn execute_with_marker(
             ))
         }
     }
+}
+
+/// 命令审批核心逻辑(对齐 choose_tool 结构)
+///
+/// - chat sessionId 为空 → `Err(...)`:无法定位前端连接,安全拒绝
+/// - `waiter.put(task_id)` → `ui.notify_command_approval` 返回 false →
+///   `waiter.cancel` → `Err(...)`:前端确认渠道不可用(未建立 WebSocket)
+/// - `timeout(300s, rx)`:
+///   - `CommandApproval(resp)` 且 `approved` → `Ok(true)` 继续执行
+///   - `approved=false` / 连接关闭(rx 被丢弃) / 超时 / Choose 变体(防御)
+///     → `Ok(false)` 拒绝执行
+async fn confirm_command(
+    waiter: &WaiterService,
+    ui: &dyn UiChoiceChannel,
+    chat_session_id: Option<&str>,
+    command: &str,
+    reason: &str,
+    mode: GuardMode,
+) -> Result<bool, String> {
+    // 无会话上下文:无法定位前端连接,安全拒绝
+    let session_id = match chat_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => {
+            return Err("命令需要人工确认,但当前会话上下文缺失".to_string());
+        }
+    };
+
+    // 登记等待槽位并推送审批请求
+    let task_id = Uuid::new_v4().to_string();
+    let rx = waiter.put(task_id.clone());
+    let req = CommandApprovalRequest {
+        task_id: task_id.clone(),
+        command: command.to_string(),
+        reason: reason.to_string(),
+        mode: mode.as_str().to_string(),
+    };
+    if !ui.notify_command_approval(&session_id, req).await {
+        waiter.cancel(&task_id);
+        return Err("前端确认渠道不可用(未建立 WebSocket 连接)".to_string());
+    }
+
+    // 挂起等待用户审批(超时/连接关闭均视为拒绝)
+    match tokio::time::timeout(Duration::from_secs(APPROVAL_TIMEOUT_SECS), rx).await {
+        Ok(Ok(InteractionResult::CommandApproval(resp))) => Ok(resp.approved),
+        // 连接关闭(等待槽位被撤销)/ 超时:视为拒绝
+        Ok(Err(_)) => Ok(false),
+        // 防御:收到非审批类交互结果(协议错乱),视为拒绝
+        Ok(Ok(_)) => {
+            waiter.cancel(&task_id);
+            Ok(false)
+        }
+        Err(_) => {
+            waiter.cancel(&task_id);
+            Ok(false)
+        }
+    }
+}
+
+/// 命令被拒绝/审批失败时返回的结构化失败(与现有失败结构一致)
+fn reject_output(command: &str, msg: &str) -> ToolOutput {
+    ToolOutput::text(
+        json!({
+            "command": command,
+            "success": false,
+            "output": msg
+        })
+        .to_string(),
+    )
 }
 
 #[cfg(test)]

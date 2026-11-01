@@ -14,8 +14,8 @@ use domain::agent::service::armory::{ArmoryFactory, ArmoryService};
 use domain::agent::{AgentConfigRepository, UiChoiceChannel, WaiterService};
 use domain::agent::SessionMemoryRepository;
 use domain::ssh::{
-    SshConnectionRepository, SshConnectionService, SshExecPort, SshFilePort, SshFileService,
-    SshSessionPort, SshTerminalService, TerminalSessionPort,
+    CommandGuard, GuardModeStore, SshConnectionRepository, SshConnectionService, SshExecPort,
+    SshFilePort, SshFileService, SshSessionPort, SshTerminalService, TerminalSessionPort,
 };
 use infrastructure::adapter::port::ssh::{
     RusshExecPort, RusshFilePort, RusshSessionPort, RusshTerminalPort,
@@ -44,6 +44,35 @@ fn resources_dir() -> PathBuf {
         .join("..")
         .join("infrastructure")
         .join("resources")
+}
+
+/// 启动时加载命令拦截守卫(危险命令规则)
+///
+/// 读取 resources/rule_config/command_guard.yml:存在则按其 rules 整体替换内置规则,
+/// 缺失或解析失败回落内置规则并告警——不阻断启动。
+fn load_command_guard() -> Arc<CommandGuard> {
+    let path = resources_dir().join("rule_config").join("command_guard.yml");
+    match CommandGuard::load_from_yml(&path) {
+        Ok(guard) => {
+            info!(
+                "🛡️ 命令拦截守卫已加载: {} 条规则 ({})",
+                guard.rule_count(),
+                path.display()
+            );
+            Arc::new(guard)
+        }
+        Err(e) => {
+            error!(
+                "⚠️ 命令拦截规则加载失败({}),回落内置规则: {}",
+                path.display(),
+                e
+            );
+            Arc::new(
+                CommandGuard::with_builtin_rules()
+                    .expect("内置默认规则应可编译(已被单测覆盖)"),
+            )
+        }
+    }
 }
 
 #[tokio::main]
@@ -126,17 +155,30 @@ async fn main() {
     // === Step 2.6: 注册 local MCP 工具(在装配 agent 前) ===
     // sshExecute 对应 ssh-agent.yml 中 tool-mcp-list.local.name
     // 装配期 init_local_tools 会按名从 LocalToolRegistry clone 一份 DynamicTool
+
+    // 命令拦截守卫 + 会话级模式暂存(危险规则 + 前端选择的拦截模式)
+    let command_guard = load_command_guard();
+    let guard_mode_store = Arc::new(GuardModeStore::new());
+
+    // 前端交互链路:等待服务(choose/sshExecute 工具挂起/唤醒)
+    // + 前端连接中心(WebSocket 承载 UiChoiceChannel),两类交互共用
+    let waiter_service = Arc::new(WaiterService::new());
+    let ui_socket_hub = Arc::new(UiSocketHub::new());
+    let ui_choice_channel: Arc<dyn UiChoiceChannel> = ui_socket_hub.clone();
+
     // 注册 marker 完成判定版(超时由模型经 timeoutSeconds 自选);
     // 旧版稳定轮询工具 build_ssh_execute_tool 保留在代码中但不再注册
     factory.local_tool_registry().register(
         "sshExecute",
-        build_ssh_execute_tool_v2(ssh_terminal_service.clone()),
+        build_ssh_execute_tool_v2(
+            ssh_terminal_service.clone(),
+            command_guard,
+            guard_mode_store.clone(),
+            waiter_service.clone(),
+            ui_choice_channel.clone(),
+        ),
     );
 
-    // 方案选择交互:等待服务(choose 工具挂起/唤醒) + 前端连接中心(WebSocket 承载 UiChoiceChannel)
-    let waiter_service = Arc::new(WaiterService::new());
-    let ui_socket_hub = Arc::new(UiSocketHub::new());
-    let ui_choice_channel: Arc<dyn UiChoiceChannel> = ui_socket_hub.clone();
     // choose 对应 ssh-agent.yml 中 tool-mcp-list.local.name
     factory.local_tool_registry().register(
         "choose",
@@ -200,6 +242,7 @@ async fn main() {
         ai_agent_react_service,
         waiter_service,
         ui_socket_hub,
+        guard_mode_store,
     };
 
     let app = router(state);

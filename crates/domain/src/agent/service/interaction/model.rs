@@ -1,4 +1,4 @@
-//! interaction/model — 方案选择交互值对象
+//! interaction/model — 人机交互值对象(方案选择 + 命令审批)
 
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +28,44 @@ pub struct ChooseResponse {
     /// 用户选择「其他」时填写的自定义内容
     #[serde(rename = "customInput", default, skip_serializing_if = "Option::is_none")]
     pub custom_input: Option<String>,
+}
+
+/// 命令审批请求(server → 前端)
+///
+/// AI 工具通道下发危险命令命中拦截策略时,由 sshExecute 工具经
+/// [`UiChoiceChannel::notify_command_approval`] 推送,前端渲染审批面板。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandApprovalRequest {
+    /// 本次审批的任务标识(工具调用唯一编号),前端回传时原样带回
+    #[serde(rename = "taskId")]
+    pub task_id: String,
+    /// 待执行的命令文本(等宽展示)
+    pub command: String,
+    /// 拦截原因(如「命中危险规则：删除根目录」「全量审查模式：所有命令均需人工确认」)
+    pub reason: String,
+    /// 当前拦截模式("confirm_all" | "rules",前端徽标展示用)
+    pub mode: String,
+}
+
+/// 命令审批响应(前端 → server)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandApprovalResponse {
+    /// 对应 [`CommandApprovalRequest`] 的 taskId
+    #[serde(rename = "taskId")]
+    pub task_id: String,
+    /// 用户是否批准执行
+    pub approved: bool,
+}
+
+/// 人机交互等待结果:WaiterService 挂起槽位的载荷类型
+///
+/// 方案选择与命令审批共用同一 taskId → oneshot 映射(单 map + 枚举判别,
+/// 保持类型安全);choose 工具收到 CommandApproval 变体 / 命令审批收到
+/// Choose 变体均属异常(前端回传错乱),按防御性分支处理。
+#[derive(Debug, Clone)]
+pub enum InteractionResult {
+    Choose(ChooseResponse),
+    CommandApproval(CommandApprovalResponse),
 }
 
 /// rig `ToolContext` 中携带的会话标识(键类型)

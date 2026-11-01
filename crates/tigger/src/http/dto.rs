@@ -30,6 +30,10 @@ pub struct ChatRequest {
     /// 从 HTTP 请求传入,经 AgentRunner → EventAgent 透传到 agent 执行层
     #[serde(rename = "terminalSessionId")]
     pub terminal_session_id: Option<String>,
+    /// 命令拦截模式（前端选择，随请求上传；缺失/非法按 rules）
+    /// 服务端按 sessionId 暂存于 GuardModeStore,sshExecute 工具执行时读取
+    #[serde(rename = "guardMode", default)]
+    pub guard_mode: Option<String>,
 }
 
 /// 创建会话请求体

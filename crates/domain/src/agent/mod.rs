@@ -21,6 +21,7 @@ pub use service::context::{
 };
 pub use model::valobj::prompt_context::PromptContextVO;
 pub use service::interaction::{
-    ChooseRequest, ChooseResponse, ToolSessionId, ToolTerminalSessionId, UiChoiceChannel,
+    CommandApprovalRequest, CommandApprovalResponse, ChooseRequest, ChooseResponse,
+    InteractionResult, ToolSessionId, ToolTerminalSessionId, UiChoiceChannel,
 };
 pub use service::waiter_service::WaiterService;

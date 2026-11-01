@@ -15,4 +15,7 @@ pub use entity::{
 pub use port::{
     SshConnectionRepository, SshExecPort, SshFilePort, SshSessionPort, TerminalSessionPort,
 };
-pub use service::{SshConnectionService, SshFileService, SshTerminalService};
+pub use service::{
+    CommandGuard, DangerRule, GuardMode, GuardModeStore, GuardVerdict, SshConnectionService,
+    SshFileService, SshTerminalService,
+};
