@@ -1,8 +1,8 @@
 //! server/choose_tool — 方案选择动态工具
 //!
-//! 模型在给出多个可行方案时调用本工具:工具把方案列表经 [`UiChoiceChannel`]
-//! 推送到前端,再按 taskId 挂起等待用户选择,收到结果后返回选中项,使 agent
-//! 按用户选择继续执行。
+//! 模型在给出多个可行方案时调用本工具:工具把「要解决的问题(question)+
+//! 方案列表(options)」经 [`UiChoiceChannel`] 推送到前端,再按 taskId 挂起
+//! 等待用户选择,收到结果后返回选中项,使 agent 按用户选择继续执行。
 //!
 //! 等待期间通过 [`WaiterService`] 的 oneshot 槽位挂起;前端经 WebSocket 回传
 //! 选择结果后,由 trigger 层调用 `WaiterService::writer` 唤醒。
@@ -28,6 +28,9 @@ pub const CHOOSE_TOOL_NAME: &str = "choose";
 /// 参数名:待用户选择的方案列表
 const ARG_OPTIONS: &str = "options";
 
+/// 参数名:本次选择要解决的问题/背景(前端展示在方案列表上方)
+const ARG_QUESTION: &str = "question";
+
 /// 等待用户选择的最长时长(秒):超时返回结构化失败,避免工具永久挂起
 const CHOOSE_TIMEOUT_SECS: u64 = 300;
 
@@ -39,20 +42,26 @@ pub fn build_choose_tool(
     ui: Arc<dyn UiChoiceChannel>,
 ) -> DynamicTool {
     let description = "当你有多个可行方案需要用户从中选择时,调用本工具把方案列表推送到前端让用户选择,并等待用户的选择结果。\
-        参数 options 为方案文本列表(至少 2 项,每项一句话说明)。工具返回用户选中的方案及其下标,随后请严格按用户所选方案继续执行。\
+        参数 question 用一句话说明「本次选择要解决的问题/背景」,options 为方案文本列表(至少 2 项,每项一句话说明);\
+        question 与 options 会一并展示给用户,使其在看到选项前先了解需要解决什么问题。\
+        工具返回用户选中的方案及其下标,随后请严格按用户所选方案继续执行。\
         若返回 success=false,表示前端交互渠道不可用或等待超时,此时请直接在回答中列出这些方案,让用户以文字回复选择。"
         .to_string();
 
     let parameters = json!({
         "type": "object",
         "properties": {
+            ARG_QUESTION: {
+                "type": "string",
+                "description": "本次选择要解决的问题或背景,一句话说明(如「服务器上检测到多个 Web 服务端口冲突,需要确定保留哪一个」)"
+            },
             ARG_OPTIONS: {
                 "type": "array",
                 "items": { "type": "string" },
                 "description": "待用户选择的方案列表,每项为一句话方案描述(至少 2 项)"
             }
         },
-        "required": [ARG_OPTIONS]
+        "required": [ARG_QUESTION, ARG_OPTIONS]
     });
 
     DynamicTool::new(
@@ -76,6 +85,13 @@ async fn execute(
     session_id: Option<String>,
     args: &serde_json::Value,
 ) -> Result<ToolOutput, ToolExecutionError> {
+    let question = parse_question(args);
+    if question.is_empty() {
+        return Err(ToolExecutionError::invalid_args(
+            "参数 question 不能为空:需一句话说明本次选择要解决的问题".to_string(),
+        ));
+    }
+
     let options = parse_options(args);
     if options.len() < 2 {
         return Err(ToolExecutionError::invalid_args(
@@ -103,6 +119,7 @@ async fn execute(
     let rx = waiter.put(task_id.clone());
     let req = ChooseRequest {
         task_id: task_id.clone(),
+        question: question.clone(),
         options: options.clone(),
     };
     if !ui.notify_choose(&session_id, req).await {
@@ -203,6 +220,14 @@ async fn execute(
             ))
         }
     }
+}
+
+/// 解析 question 参数:去除首尾空白(空串表示缺失,由调用方校验)
+fn parse_question(args: &serde_json::Value) -> String {
+    args.get(ARG_QUESTION)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
 }
 
 /// 解析 options 参数:过滤空白项,保持原顺序

@@ -4,7 +4,7 @@
 //!
 //! 初始化内容：
 //! 1. 利用责任链多线程数据加载能力，并行从 SessionMemoryRepository 加载：
-//!    - 历史记忆：最近 30 条结构化长期记忆（MemoryMessage 原样，含思考标记；模型口径清洗在 AiCallNode），写入 ctx.history_memory
+//!    - 历史记忆：最近 30 条结构化长期记忆（SessionMemoryMessage 原样，含思考标记；模型口径清洗在 AiCallNode），写入 ctx.history_memory
 //!    - 里程碑快照：全量里程碑，回填 milestone_tracker 内存（幂等，冷启动恢复）
 //!    主线程等待 join 完成后再路由到下一节点。
 //! 2. 写入会话元数据（首轮落归属+标题：取用户首个问题前缀截断；后续轮仅刷新活跃时间）。

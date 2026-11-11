@@ -13,10 +13,11 @@ use domain::agent::service::armory::event::{
 };
 use domain::agent::service::armory::runner::{AgentEventStream, AgentRunner};
 use domain::agent::service::context::{
-    ContextMessage, ContextService, MemoryMessage, MileStoneEntry, MileStoneTracker,
+    ContextMessage, ContextService, MileStoneEntry, MileStoneTracker, SessionMemoryMessage,
     SessionMemoryRepository,
 };
 use domain::agent::service::intent::{IntentResult, IntentService};
+use domain::agent::service::memory::longmemory::LongMemoryService;
 use parking_lot::Mutex;
 
 /// 历史消息中的工具调用信息（参数 + 结果）
@@ -544,7 +545,7 @@ mod tests {
     /// mem_to_ctx：正文原样透传（思考标记剥离已移至 strip_history_reasoning）
     #[test]
     fn mem_to_ctx_passes_content_through() {
-        let m = MemoryMessage {
+        let m = SessionMemoryMessage {
             role: "assistant".into(),
             content: "正文[reasoning-delta]思考尾巴".into(),
             tool_name: None,
@@ -555,7 +556,7 @@ mod tests {
         };
         assert_eq!(mem_to_ctx(&m).content, "正文[reasoning-delta]思考尾巴");
         // 工具结果分支不受影响
-        let m2 = MemoryMessage {
+        let m2 = SessionMemoryMessage {
             role: "tool".into(),
             content: String::new(),
             tool_name: Some("t".into()),
@@ -571,7 +572,7 @@ mod tests {
     #[test]
     fn strip_history_reasoning_strips_assistant_and_drops_empty() {
         let history = vec![
-            MemoryMessage {
+            SessionMemoryMessage {
                 role: "user".into(),
                 content: "[reasoning-delta]用户原文".into(),
                 tool_name: None,
@@ -580,7 +581,7 @@ mod tests {
                 message_id: None,
                 created_at: None,
             },
-            MemoryMessage {
+            SessionMemoryMessage {
                 role: "assistant".into(),
                 content: "答案[reasoning-delta]思考尾巴".into(),
                 tool_name: None,
@@ -589,7 +590,7 @@ mod tests {
                 message_id: None,
                 created_at: None,
             },
-            MemoryMessage {
+            SessionMemoryMessage {
                 role: "assistant".into(),
                 content: "[reasoning]纯思考".into(),
                 tool_name: None,
@@ -598,7 +599,7 @@ mod tests {
                 message_id: None,
                 created_at: None,
             },
-            MemoryMessage {
+            SessionMemoryMessage {
                 role: "assistant".into(),
                 content: String::new(),
                 tool_name: Some("t".into()),
@@ -607,7 +608,7 @@ mod tests {
                 message_id: None,
                 created_at: None,
             },
-            MemoryMessage {
+            SessionMemoryMessage {
                 role: "tool".into(),
                 content: String::new(),
                 tool_name: Some("t".into()),
@@ -699,14 +700,77 @@ mod tests {
         assert!(json.contains("\"input_tokens\":120"), "trace JSON 需含 input_tokens: {json}");
         assert!(json.contains("\"output_tokens\":45"), "trace JSON 需含 output_tokens: {json}");
     }
+
+    /// reason_text：三变体各自一句中文，UpstreamStreamError 拼接原始错误
+    #[test]
+    fn abnormal_termination_reason_text() {
+        assert_eq!(
+            AbnormalTermination::ClientDisconnected.reason_text(),
+            "客户端连接已断开"
+        );
+        assert_eq!(
+            AbnormalTermination::StreamIdleTimeout { idle_secs: 300 }.reason_text(),
+            "模型响应流空闲超时（300 秒无任何事件）"
+        );
+        assert_eq!(
+            AbnormalTermination::UpstreamStreamError { error: "boom".into() }.reason_text(),
+            "上游模型流错误：boom"
+        );
+    }
+
+    /// memory_row_text：system 行骨架统一带 [系统提示] 前缀 + 异常原因 + 重试提示
+    #[test]
+    fn abnormal_termination_memory_row_text() {
+        for t in [
+            AbnormalTermination::ClientDisconnected,
+            AbnormalTermination::StreamIdleTimeout { idle_secs: 300 },
+            AbnormalTermination::UpstreamStreamError { error: "boom".into() },
+        ] {
+            let row = t.memory_row_text();
+            assert!(row.starts_with("[系统提示] 上一轮回答异常终止"), "行需带系统提示前缀: {row}");
+            assert!(row.contains("已保存部分产出，如需完整结果请重新提出。"), "行需带重试提示: {row}");
+        }
+        assert!(
+            AbnormalTermination::StreamIdleTimeout { idle_secs: 300 }
+                .memory_row_text()
+                .contains("300 秒")
+        );
+        assert!(
+            AbnormalTermination::UpstreamStreamError { error: "boom".into() }
+                .memory_row_text()
+                .contains("boom")
+        );
+    }
+
+    /// 首因优先：mark_abnormal_termination 已有标记时忽略后续写入（防连锁覆盖）
+    #[test]
+    fn mark_abnormal_termination_first_cause_wins() {
+        let cell = Arc::new(Mutex::new(None));
+        assert!(cell.lock().is_none(), "初始应为 None");
+        // 直接经单元格模拟 helper 语义：首个原因优先
+        let mark = |cell: &Arc<Mutex<Option<AbnormalTermination>>>, t: AbnormalTermination| {
+            let mut g = cell.lock();
+            if g.is_none() {
+                *g = Some(t);
+            }
+        };
+        mark(&cell, AbnormalTermination::UpstreamStreamError { error: "first".into() });
+        mark(&cell, AbnormalTermination::ClientDisconnected);
+        match &*cell.lock() {
+            Some(AbnormalTermination::UpstreamStreamError { error }) => {
+                assert_eq!(error, "first", "首个原因应被保留")
+            }
+            other => panic!("首因优先被破坏: {other:?}"),
+        }
+    }
 }
 
 // ============================================================================
-// 跨层边界映射：domain MemoryMessage ↔ agent_runtime HistoryMessage / ContextMessage
+// 跨层边界映射：domain SessionMemoryMessage ↔ agent_runtime HistoryMessage / ContextMessage
 // 严格放在 agent_runtime 边界，避免 domain 反向依赖 agent_runtime 类型。
 // ============================================================================
 
-/// 持久化值对象 MemoryMessage → 剪裁/喂 rig 用的 ContextMessage
+/// 持久化值对象 SessionMemoryMessage → 剪裁/喂 rig 用的 ContextMessage
 ///
 /// tool 退化为文本（与 EventAgent::ctx_to_rig_message 一致，规避 rig
 /// tool_call/tool_result 配对校验失败）：
@@ -717,7 +781,7 @@ mod tests {
 /// 模型口径清洗已移至 `strip_history_reasoning`（AiCallNode 在 trim_history
 /// 剪裁之前调用，见其文档）：本函数只做 tool 退化 + 字段平移，正文原样透传
 /// （思考标记的剥离由清洗步统一负责）。
-pub fn mem_to_ctx(m: &MemoryMessage) -> ContextMessage {
+pub fn mem_to_ctx(m: &SessionMemoryMessage) -> ContextMessage {
     let content = if let Some(r) = &m.tool_result {
         r.clone()
     } else if let Some(a) = &m.tool_args {
@@ -748,7 +812,7 @@ pub fn mem_to_ctx(m: &MemoryMessage) -> ContextMessage {
 /// 清洗时机对齐设计原则：AiCallNode 在 trim_history 剪裁之前调用
 /// （见 ai_call_node::do_apply 第 2 步），保证进入 token 预算计算与
 /// rig history 的内容不含思考标记——思考过程只落库展示，绝不进入模型上下文。
-pub fn strip_history_reasoning(history: &[MemoryMessage]) -> Vec<MemoryMessage> {
+pub fn strip_history_reasoning(history: &[SessionMemoryMessage]) -> Vec<SessionMemoryMessage> {
     history
         .iter()
         .filter_map(|m| {
@@ -759,18 +823,18 @@ pub fn strip_history_reasoning(history: &[MemoryMessage]) -> Vec<MemoryMessage> 
             if content.is_empty() {
                 return None;
             }
-            Some(MemoryMessage { content, ..m.clone() })
+            Some(SessionMemoryMessage { content, ..m.clone() })
         })
         .collect()
 }
 
-/// 本轮 HistoryMessage → 持久化 MemoryMessage（tool_info 三字段平移）
-pub fn hist_to_mem(h: &HistoryMessage) -> MemoryMessage {
+/// 本轮 HistoryMessage → 持久化 SessionMemoryMessage（tool_info 三字段平移）
+pub fn hist_to_mem(h: &HistoryMessage) -> SessionMemoryMessage {
     let (tool_name, tool_args, tool_result) = match &h.tool_info {
         Some(t) => (t.tool_name.clone(), t.tool_args.clone(), t.tool_result.clone()),
         None => (None, None, None),
     };
-    MemoryMessage {
+    SessionMemoryMessage {
         role: h.role.clone(),
         content: h.message.clone().unwrap_or_default(),
         tool_name,
@@ -808,6 +872,63 @@ pub fn hist_to_entry(h: &HistoryMessage) -> MileStoneEntry {
     e
 }
 
+/// 大模型非正常终止标记（动态上下文共享单元格的首因记录）
+///
+/// 三种触发场景：
+/// - `ClientDisconnected`：前端主动断开（下游 tx.send 失败 = SSE 流被 drop）；
+/// - `StreamIdleTimeout`：流空闲超时（idle 时长内无任何事件）；
+/// - `UpstreamStreamError`：上游模型流错误（根级 AgentEventKind::Error 事件）。
+///
+/// SessionHandleNode 收尾 task 写入（首个原因优先，防连锁覆盖），
+/// ErrorNode 经重建 ctx 注入同一单元格读取；持久化侧取 `memory_row_text`
+/// 以 role='system' 历史行落库，经既有历史通道进入模型下一轮上下文。
+#[derive(Debug, Clone)]
+pub enum AbnormalTermination {
+    /// 前端主动断开（下游 tx.send 失败 = SSE 流被 drop）
+    ClientDisconnected,
+    /// 流空闲超时（idle 时长内无任何事件）
+    StreamIdleTimeout { idle_secs: u64 },
+    /// 上游模型流错误（根级 AgentEventKind::Error 事件，携带原始错误文本）
+    UpstreamStreamError { error: String },
+}
+
+impl AbnormalTermination {
+    /// 人类可读原因（日志 + ErrorNode 补发事件的 error 字段）
+    pub fn reason_text(&self) -> String {
+        match self {
+            AbnormalTermination::ClientDisconnected => "客户端连接已断开".to_string(),
+            AbnormalTermination::StreamIdleTimeout { idle_secs } => {
+                format!("模型响应流空闲超时（{} 秒无任何事件）", idle_secs)
+            }
+            AbnormalTermination::UpstreamStreamError { error } => {
+                format!("上游模型流错误：{}", error)
+            }
+        }
+    }
+
+    /// 写入长期记忆的 system 行内容（方案C：错误记录作为对话时间线的一等公民，
+    /// 经 load_recent_messages 历史通道进入模型下一轮上下文）
+    pub fn memory_row_text(&self) -> String {
+        match self {
+            AbnormalTermination::ClientDisconnected => {
+                "[系统提示] 上一轮回答异常终止（客户端连接断开）。已保存部分产出，如需完整结果请重新提出。".to_string()
+            }
+            AbnormalTermination::StreamIdleTimeout { idle_secs } => {
+                format!(
+                    "[系统提示] 上一轮回答异常终止（模型响应流空闲超过 {} 秒）。已保存部分产出，如需完整结果请重新提出。",
+                    idle_secs
+                )
+            }
+            AbnormalTermination::UpstreamStreamError { error } => {
+                format!(
+                    "[系统提示] 上一轮回答异常终止（上游模型流错误：{}）。已保存部分产出，如需完整结果请重新提出。",
+                    error
+                )
+            }
+        }
+    }
+}
+
 /// ReAct 责任链动态上下文
 ///
 /// 字段说明：
@@ -816,7 +937,7 @@ pub fn hist_to_entry(h: &HistoryMessage) -> MileStoneEntry {
 /// - `context_service`：domain 业务层上下文处理服务（AiCallNode 调 build_prompt_context 富化、trim_history 剪裁）
 /// - `milestone_tracker`：里程碑跟踪器（AiCallNode 每轮 detect 写入，MileStoneProvider 读取注入 prompt）
 /// - `memory_repo`：长期记忆 + 里程碑快照仓储（RootNode 加载、AiCallNode 持久化、MileStoneProvider 兜底加载共用）
-/// - `history_memory`：RootNode 从仓储加载的结构化历史记忆（最近 30 条，MemoryMessage
+/// - `history_memory`：RootNode 从仓储加载的结构化历史记忆（最近 30 条，SessionMemoryMessage
 ///   原样形态，含思考标记），AiCallNode 喂模型前经 `strip_history_reasoning` 清洗
 ///   + `mem_to_ctx` 映射，再 trim_history 剪裁喂 rig（run_stream_with_history）
 /// - `current_turn_messages`：本轮消息数组（RootNode 写入用户原信息富化前；
@@ -825,6 +946,8 @@ pub fn hist_to_entry(h: &HistoryMessage) -> MileStoneEntry {
 /// - `inner_stream`：AiCallNode 调 runner.run_stream() 拿到的事件流，UserFeedbackNode 取出做后处理
 /// - `intent_service`：意图识别服务（None 表示未装配意图子系统；AiCallNode 富化前调 classify）
 /// - `current_intent`：本轮分类出的当前意图（AiCallNode 写入，反馈回路读取并回写重分类结果）
+/// - `abnormal_termination`：本轮异常终止标记（SessionHandleNode 收尾 task 写入并读取做分支；
+///   ErrorNode 经重建 ctx 时克隆同一 Arc 读取原因。首个原因优先，先写者赢）
 /// - `data_objects`：节点间任意 KV 透传扩展槽
 pub struct ReActContext {
     pub runner: Arc<dyn AgentRunner + Send + Sync>,
@@ -838,9 +961,9 @@ pub struct ReActContext {
     /// 长期记忆 + 里程碑快照仓储（RootNode 加载 / AiCallNode 持久化 / Provider 兜底共用）
     pub memory_repo: Arc<dyn SessionMemoryRepository>,
 
-    /// 历史记忆：RootNode 加载的结构化历史（最近 30 条，MemoryMessage 原样形态，
+    /// 历史记忆：RootNode 加载的结构化历史（最近 30 条，SessionMemoryMessage 原样形态，
     /// 含思考标记）；AiCallNode 喂模型前经 `strip_history_reasoning` 清洗 + `mem_to_ctx` 映射
-    pub history_memory: Vec<MemoryMessage>,
+    pub history_memory: Vec<SessionMemoryMessage>,
     /// 富化后的最终消息（AiCallNode 写入，UserFeedbackNode 可读）
     pub enriched_message: Option<String>,
     /// 剪裁后的历史消息（AiCallNode 写入，留白扩展）
@@ -851,8 +974,15 @@ pub struct ReActContext {
     pub intent_service: Option<Arc<IntentService>>,
     /// 本轮分类出的当前意图（AiCallNode 富化前写入；反馈回路读取，重分类时回写）
     pub current_intent: Arc<Mutex<Option<IntentResult>>>,
+    /// 本轮异常终止标记。SessionHandleNode 收尾 task 写入并读取做分支；
+    /// ErrorNode 经重建 ctx 时克隆同一 Arc 读取原因。首个原因优先（先写者赢，防连锁覆盖）。
+    pub abnormal_termination: Arc<Mutex<Option<AbnormalTermination>>>,
     /// 本轮消息数组（RootNode 初始化为含用户原信息，AiCallNode 持续追加 ai 回复片段）
     pub current_turn_messages: Arc<Mutex<Vec<HistoryMessage>>>,
+    /// 长期记忆服务（None = 未装配；SessionHandleNode 收尾期触发提取）
+    pub long_memory_service: Option<Arc<LongMemoryService>>,
+    /// 当前终端会话 id（长期记忆 flag 解析用：`{user_id}:{connection_id}`）
+    pub terminal_session_id: Option<String>,
     /// 节点间扩展槽（弱类型）
     pub data_objects: HashMap<String, Arc<dyn Any + Send + Sync>>,
 }
@@ -880,7 +1010,10 @@ impl ReActContext {
             inner_stream: None,
             intent_service,
             current_intent: Arc::new(Mutex::new(None)),
+            abnormal_termination: Arc::new(Mutex::new(None)),
             current_turn_messages: Arc::new(Mutex::new(Vec::new())),
+            long_memory_service: None,
+            terminal_session_id: None,
             data_objects: HashMap::new(),
         }
     }
@@ -899,5 +1032,40 @@ impl ReActContext {
     pub fn with_intent_service(mut self, intent_service: Option<Arc<IntentService>>) -> Self {
         self.intent_service = intent_service;
         self
+    }
+
+    /// 装配长期记忆服务（None 表示未装配：跳过触发，不影响主流程）
+    pub fn with_long_memory(
+        mut self,
+        service: Option<Arc<LongMemoryService>>,
+        terminal_session_id: Option<String>,
+    ) -> Self {
+        self.long_memory_service = service;
+        self.terminal_session_id = terminal_session_id;
+        self
+    }
+
+    /// 注入异常终止标记单元格（ErrorNode 重建 ctx 时必须注入同一 Arc，
+    /// 否则读到空标记、无法读取 SessionHandleNode 记录的原因）
+    pub fn with_abnormal_termination(
+        mut self,
+        cell: Arc<Mutex<Option<AbnormalTermination>>>,
+    ) -> Self {
+        self.abnormal_termination = cell;
+        self
+    }
+
+    /// 写入本轮异常终止标记（首个原因优先：已有标记时忽略后续写入，
+    /// 防"上游错误后客户端又断开"的连锁覆盖）
+    pub fn mark_abnormal_termination(&self, t: AbnormalTermination) {
+        let mut guard = self.abnormal_termination.lock();
+        if guard.is_none() {
+            *guard = Some(t);
+        }
+    }
+
+    /// 读取本轮异常终止标记快照（不取出，保留单元格供后续读取）
+    pub fn abnormal_termination_snapshot(&self) -> Option<AbnormalTermination> {
+        self.abnormal_termination.lock().clone()
     }
 }

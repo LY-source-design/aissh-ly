@@ -2,10 +2,11 @@
 //!
 //! 介于 domain 和 trigger 之间：
 //! - 持有 domain 的 AgentRegistry 引用
-//! - 内部维护一条 ReAct 责任链（RootNode → AiCallNode → UserFeedbackNode）
+//! - 内部维护一条 ReAct 责任链（RootNode → AiCallNode → SessionHandleNode → UserFeedbackNode；
+//!   异常终止时 SessionHandleNode 收尾 task 内经 NodeRegistry 真实调用 ErrorNode）
 //! - 对外两个入口方法：
 //!   - chat()：非流式，直接调 runner.run()，不走责任链
-//!   - chat_stream()：流式，走责任链编排（富化/剪裁/后处理留白）
+//!   - chat_stream()：流式，走责任链编排（富化/剪裁/流式消费/收尾持久化/异常处理）
 
 use std::sync::Arc;
 
@@ -13,7 +14,8 @@ use domain::agent::service::armory::event::{AgentEvent, AgentEventKind};
 use domain::agent::service::armory::runner::AgentEventStream;
 use domain::agent::service::context::{ContextService, MileStoneTracker, SessionMemoryRepository};
 use domain::agent::service::intent::IntentService;
-use domain::agent::{AgentRegistry, MemoryMessage, SessionMeta};
+use domain::agent::service::memory::longmemory::LongMemoryService;
+use domain::agent::{AgentRegistry, SessionMemoryMessage, SessionMeta};
 use domain::framework::chain_of_responsibility::{
     NodeRegistry, StrategyHandler, StrategyRouter, panic_handler,
 };
@@ -22,7 +24,9 @@ use futures::SinkExt;
 
 use crate::context::ReActContext;
 use crate::node::ai_call_node::AiCallNode;
+use crate::node::error_node::ErrorNode;
 use crate::node::root_node::RootNode;
+use crate::node::session_handle_node::SessionHandleNode;
 use crate::node::user_feedback_node::UserFeedbackNode;
 use crate::request::ReActRequest;
 
@@ -45,6 +49,9 @@ pub struct AIAgentReActService {
     /// 意图识别服务（注入 ReActContext.intent_service，AiCallNode 富化前分类 +
     /// 工具结果反馈回路共用；None 表示未装配意图子系统）
     intent_service: Option<Arc<IntentService>>,
+    /// 长期记忆服务（注入 ReActContext，SessionHandleNode 收尾期触发提取；
+    /// 召回由 ContextService 中的 LongMemoryContextProvider 负责）
+    long_memory_service: Option<Arc<LongMemoryService>>,
     #[allow(unused)]
     node_registry: Arc<NodeRegistry<ReActRequest, ReActContext, AgentEventStream>>,
     root: Arc<dyn StrategyRouter<ReActRequest, ReActContext, AgentEventStream>>,
@@ -57,6 +64,7 @@ impl AIAgentReActService {
         milestone_tracker: Arc<MileStoneTracker>,
         memory_repo: Arc<dyn SessionMemoryRepository>,
         intent_service: Option<Arc<IntentService>>,
+        long_memory_service: Option<Arc<LongMemoryService>>,
     ) -> Self {
         let node_registry = Arc::new(NodeRegistry::<
             ReActRequest,
@@ -69,10 +77,17 @@ impl AIAgentReActService {
 
         let root = Arc::new(RootNode::new(node_registry.clone(), panic_default.clone()));
         let ai_call = Arc::new(AiCallNode::new(node_registry.clone(), panic_default.clone()));
-        let user_feedback = Arc::new(UserFeedbackNode::new(node_registry.clone(), panic_default));
+        let session_handle = Arc::new(SessionHandleNode::new(node_registry.clone(), panic_default.clone()));
+        let error = Arc::new(ErrorNode::new(node_registry.clone(), panic_default));
+        let user_feedback = Arc::new(UserFeedbackNode::new(
+            node_registry.clone(),
+            panic_handler::<ReActRequest, ReActContext, AgentEventStream>(),
+        ));
 
         node_registry.register_dyn("rootNode", root.clone());
         node_registry.register_dyn("aiCallNode", ai_call);
+        node_registry.register_dyn("sessionHandleNode", session_handle);
+        node_registry.register_dyn("errorNode", error);
         node_registry.register_dyn("userFeedbackNode", user_feedback);
 
         Self {
@@ -81,6 +96,7 @@ impl AIAgentReActService {
             milestone_tracker,
             memory_repo,
             intent_service,
+            long_memory_service,
             node_registry,
             root,
         }
@@ -106,7 +122,7 @@ impl AIAgentReActService {
         &self,
         session_id: &str,
         limit: usize,
-    ) -> anyhow::Result<Vec<MemoryMessage>> {
+    ) -> anyhow::Result<Vec<SessionMemoryMessage>> {
         self.memory_repo.load_recent_messages(session_id, limit).await
     }
 
@@ -119,7 +135,7 @@ impl AIAgentReActService {
         &self,
         session_id: &str,
         limit: usize,
-    ) -> anyhow::Result<Vec<MemoryMessage>> {
+    ) -> anyhow::Result<Vec<SessionMemoryMessage>> {
         self.memory_repo
             .load_display_messages(session_id, limit)
             .await
@@ -136,7 +152,8 @@ impl AIAgentReActService {
         self.memory_repo.list_sessions_by_user(user_id).await
     }
 
-    /// 流式对话：走责任链 → RootNode → AiCallNode → UserFeedbackNode
+    /// 流式对话：走责任链 → RootNode → AiCallNode → SessionHandleNode → UserFeedbackNode
+    /// （异常终止时 SessionHandleNode 收尾 task 内经 NodeRegistry 真实调用 ErrorNode）
     pub fn chat_stream(&self, req: ReActRequest) -> AgentEventStream {
         // 找不到 agent → 返回一个只发 Error 事件的 stream（参考 EventAgent spawn+mpsc）
         let vo = match self.agent_registry.get(&req.agent_id) {
@@ -154,6 +171,10 @@ impl AIAgentReActService {
             self.milestone_tracker.clone(),
             self.memory_repo.clone(),
             self.intent_service.clone(),
+        )
+        .with_long_memory(
+            self.long_memory_service.clone(),
+            req.terminal_session_id.clone(),
         );
 
         // 必须经 StrategyHandler::apply 进入责任链：

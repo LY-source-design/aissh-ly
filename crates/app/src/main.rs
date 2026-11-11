@@ -14,6 +14,11 @@ use domain::agent::service::armory::matter::skills::SkillLoaderConfig;
 use domain::agent::service::armory::{ArmoryFactory, ArmoryService};
 use domain::agent::{AgentConfigRepository, UiChoiceChannel, WaiterService};
 use domain::agent::SessionMemoryRepository;
+use domain::agent::adapter::port::{EmbeddingPort, TokenizerPort};
+use domain::agent::adapter::repository::LongMemoryRepository;
+use domain::agent::service::memory::longmemory::{
+    LongMemoryLlm, LongMemoryPipeline, LongMemoryService, start_consumer,
+};
 use domain::ssh::{
     CommandGuard, FileGuard, GuardModeStore, SshConnectionRepository, SshConnectionService,
     SshExecPort, SshFilePort, SshFileService, SshSessionPort, SshTerminalService,
@@ -23,8 +28,12 @@ use infrastructure::adapter::port::ssh::{
     RusshExecPort, RusshFilePort, RusshSessionPort, RusshTerminalPort,
 };
 use infrastructure::gateway::SftpGateway;
+use infrastructure::gateway::embedding::EmbeddingGateway;
+use infrastructure::gateway::llm_tokenizer::JiebaTokenizer;
 use infrastructure::adapter::repository::ssh::{default_db_path, SqliteSshConnectionRepository};
 use infrastructure::adapter::repository::session_memory::SqliteSessionMemoryRepository;
+use infrastructure::adapter::repository::long_memory::SqliteLongMemoryRepository;
+use infrastructure::dao::long_memory::LongMemoryDao;
 use infrastructure::adapter::repository::config_yml::YamlAgentConfigRepository;
 use tigger::{AppState, UiSocketHub, router};
 use tracing::{error, info};
@@ -181,7 +190,7 @@ async fn main() {
         }
     };
     let memory_repo: Arc<dyn SessionMemoryRepository> = Arc::new(memory_repo);
-    info!("📂 长期记忆/里程碑快照仓储已初始化: {}", db_path.display());
+    info!("📂 会话记忆/里程碑快照仓储已初始化: {}", db_path.display());
 
     // === Step 2.6: 注册 local MCP 工具(在装配 agent 前) ===
     // sshExecute 对应 ssh-agent.yml 中 tool-mcp-list.local.name
@@ -273,6 +282,14 @@ async fn main() {
     let intent_llm_config = configs
         .first()
         .map(|c| (c.module.ai_api.clone(), c.module.chat_model.model.clone()));
+    // 长期记忆向量化 API：优先 module.embedding-api（可指向独立的向量服务），
+    // 未配置时降级复用主模型 ai-api
+    let embedding_api_config = configs.first().map(|c| {
+        c.module
+            .embedding_api
+            .clone()
+            .unwrap_or_else(|| c.module.ai_api.clone())
+    });
 
     let service = ArmoryService::new(factory.clone());
     if let Err(e) = service.accept_armory_agents(configs).await {
@@ -293,14 +310,66 @@ async fn main() {
     let intent_tracker = Arc::new(domain::agent::service::intent::IntentContextTracker::new());
     // LLM 意图分类器：复用 agent 同源 AI API 配置（from_ai_api，app 层免直接依赖 rig）。
     // configs 为空（无 agent 配置）时 intent_service 为 None，AiCallNode 跳过分类与反馈回路
-    let intent_service = intent_llm_config.map(|(ai_api, model)| {
+    let intent_service = intent_llm_config.as_ref().map(|(ai_api, model)| {
         Arc::new(domain::agent::service::intent::IntentService::new(
             intent_tracker.clone(),
             Some(domain::agent::service::intent::LLMIntentClassifier::from_ai_api(
-                &ai_api, model,
+                ai_api,
+                model.clone(),
             )),
         ))
     });
+
+    // === Step 3.4b: 构造长期记忆服务（旁路消费者）===
+    // 无 agent 配置（无 AI API）时整体跳过：召回 provider 不注册、收尾触发不执行
+    let (long_memory_pipeline, long_memory_rx) = LongMemoryPipeline::channel();
+    let mut long_memory_repo_opt: Option<Arc<dyn LongMemoryRepository>> = None;
+    let long_memory_service: Option<Arc<LongMemoryService>> =
+        if let (Some((ai_api, model)), Some(emb_api)) = (&intent_llm_config, &embedding_api_config) {
+            match LongMemoryDao::open(&db_path).await {
+                Ok(dao) => {
+                    let repo: Arc<dyn LongMemoryRepository> =
+                        Arc::new(SqliteLongMemoryRepository::new(Arc::new(dao)));
+                    long_memory_repo_opt = Some(repo.clone());
+                    let tokenizer: Arc<dyn TokenizerPort> = Arc::new(JiebaTokenizer::new());
+                    // 向量化走专用 API（未配置时 emb_api 即主 ai-api）
+                    let embedding: Arc<dyn EmbeddingPort> = match EmbeddingGateway::new(
+                        emb_api,
+                        emb_api.embedding_model.clone(),
+                    ) {
+                        Ok(g) => Arc::new(g),
+                        Err(e) => {
+                            error!("❌ 长期记忆向量化网关初始化失败: {e}");
+                            return;
+                        }
+                    };
+                    let llm = Arc::new(LongMemoryLlm::from_ai_api(ai_api, model.clone()));
+                    Some(Arc::new(LongMemoryService::new(
+                        repo,
+                        memory_repo.clone(),
+                        tokenizer,
+                        embedding,
+                        llm,
+                        Some(ssh_terminal_service.clone()),
+                        long_memory_pipeline,
+                    )))
+                }
+                Err(e) => {
+                    error!("❌ 长期记忆库初始化失败: {e}");
+                    return;
+                }
+            }
+        } else {
+            info!("长期记忆未装配（无 agent AI API 配置）");
+            None
+        };
+    // 旁路消费者：启动补偿历史 PENDING 任务 + 常驻接收触发任务
+    if let (Some(svc), Some(repo)) = (long_memory_service.clone(), long_memory_repo_opt) {
+        let write = svc.write_service();
+        tokio::spawn(async move {
+            start_consumer(write, repo, long_memory_rx).await;
+        });
+    }
     // 收集所有 ContextProvider 实现，按 order 降序执行富化
     let mut context_service_inner = domain::agent::service::context::ContextService::new();
     context_service_inner.register(Box::new(
@@ -318,6 +387,20 @@ async fn main() {
     context_service_inner.register(Box::new(
         domain::agent::service::context::IntentContextProvider::new(intent_tracker),
     ));
+    // 长期记忆召回富化（order=80）：按 {user_id}:{connection_id} 作用域混合召回 top5 前缀注入
+    if let Some(svc) = &long_memory_service {
+        context_service_inner.register(Box::new(
+            domain::agent::service::context::LongMemoryContextProvider::new(
+                svc.recall_service(),
+                Some(ssh_terminal_service.clone()),
+            ),
+        ));
+    }
+    // 最近用户消息富化（order=25）：经 SessionMemoryRepository 按 sessionId 查库，
+    // 注入最近 2 条用户原消息（富化前口径），不触碰 runtime 链路
+    context_service_inner.register(Box::new(
+        domain::agent::service::context::RecentUserMessagesProvider::new(memory_repo.clone()),
+    ));
     let context_service = Arc::new(context_service_inner);
 
     // === Step 3.5: 构造 AIAgentReActService（agent_runtime 层）===
@@ -328,6 +411,7 @@ async fn main() {
         milestone_tracker,
         memory_repo,
         intent_service,
+        long_memory_service,
     ));
 
     // === Step 4: 构建 AppState + 启动 axum ===

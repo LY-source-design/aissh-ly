@@ -1,13 +1,16 @@
-//! adapter::repository::session_memory — 长期记忆 + 里程碑快照 SQLite 仓储
+//! adapter::repository::session_memory — 会话记忆 + 里程碑快照 SQLite 仓储
 //!
 //! 数据源：本地 SQLite 单文件（复用 data/aissh.db，与 ssh 仓储同库不同表）。
 //! rusqlite 同步库，所有 DB 操作经 `tokio::task::spawn_blocking` 包裹，
 //! 连接以 `Arc<Mutex<Connection>>` 共享（单写者串行化），WAL 模式读写不串行。
 //!
 //! 三张表：
-//! - `session_memory`：长期记忆（按 session 追加用户原信息 + ai 回复含工具调用）
+//! - `session_memory`：会话记忆（按 session 追加用户原信息 + ai 回复含工具调用）
 //! - `session_milestone_snapshot`：里程碑快照（按 session 全量覆盖，重启回填内存）
 //! - `session_meta`：会话元数据（归属 + 标题，按用户列会话清单）
+//!
+//! > 长期记忆（`long_memory` / `long_memory_cursor` / `long_memory_task`）由
+//! > [super::long_memory::SqliteLongMemoryRepository] 承载，同库不同表。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -18,7 +21,8 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, Row};
 
 use domain::agent::service::context::{
-    MemoryMessage, MileStone, MileStoneType, SessionMemoryRepository, SessionMeta, TriggerSource,
+    MileStone, MileStoneType, SessionMemoryMessage, SessionMemoryRepository, SessionMeta,
+    TriggerSource,
 };
 
 /// 建表迁移（幂等，与 ssh 仓储同库）
@@ -74,7 +78,7 @@ CREATE TABLE IF NOT EXISTS session_meta (
 CREATE INDEX IF NOT EXISTS idx_session_meta_user ON session_meta(user_id, updated_at DESC);
 "#;
 
-/// 长期记忆 + 里程碑快照 SQLite 仓储
+/// 会话记忆 + 里程碑快照 SQLite 仓储
 pub struct SqliteSessionMemoryRepository {
     conn: Arc<Mutex<Connection>>,
 }
@@ -137,10 +141,10 @@ impl SqliteSessionMemoryRepository {
         session_id: &str,
         limit: usize,
         include_trace: bool,
-    ) -> Result<Vec<MemoryMessage>> {
+    ) -> Result<Vec<SessionMemoryMessage>> {
         let session_id = session_id.to_string();
         let conn = self.conn.clone();
-        tokio::task::spawn_blocking(move || -> Result<Vec<MemoryMessage>> {
+        tokio::task::spawn_blocking(move || -> Result<Vec<SessionMemoryMessage>> {
             let guard = conn.lock();
             let sql = if include_trace {
                 "SELECT role, content, tool_name, tool_args, tool_result, message_id, created_at
@@ -167,11 +171,91 @@ impl SqliteSessionMemoryRepository {
         })
         .await?
     }
+
+    /// 读取最近 limit 条用户消息（`role = 'user'`，时间正序）
+    ///
+    /// 供 `RecentUserMessagesProvider` 富化用：SQL 层按角色精确过滤，
+    /// 不为凑条数拉取 assistant/tool 行。
+    async fn load_user_messages(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<SessionMemoryMessage>> {
+        let session_id = session_id.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<SessionMemoryMessage>> {
+            let guard = conn.lock();
+            let mut stmt = guard.prepare(
+                "SELECT role, content, tool_name, tool_args, tool_result, message_id, created_at
+                   FROM session_memory
+                  WHERE session_id = ?1 AND role = 'user'
+                  ORDER BY seq DESC
+                  LIMIT ?2",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![session_id, limit as i64])?;
+            let mut list = Vec::new();
+            while let Some(row) = rows.next()? {
+                list.push(row_to_memory(row)?);
+            }
+            // DESC 取最近 N 条后反转成时间正序
+            list.reverse();
+            Ok(list)
+        })
+        .await?
+    }
+
+    /// 读取 `(from_seq_exclusive, to_seq_inclusive]` 区间消息（时间正序，排除 trace 行）
+    ///
+    /// 供长期记忆 COMPLETE 任务提取区间用。
+    async fn load_messages_range(
+        &self,
+        session_id: &str,
+        from_seq_exclusive: i64,
+        to_seq_inclusive: i64,
+    ) -> Result<Vec<SessionMemoryMessage>> {
+        let session_id = session_id.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<SessionMemoryMessage>> {
+            let guard = conn.lock();
+            let mut stmt = guard.prepare(
+                "SELECT role, content, tool_name, tool_args, tool_result, message_id, created_at
+                   FROM session_memory
+                  WHERE session_id = ?1 AND seq > ?2 AND seq <= ?3 AND role <> 'trace'
+                  ORDER BY seq ASC",
+            )?;
+            let mut rows =
+                stmt.query(rusqlite::params![session_id, from_seq_exclusive, to_seq_inclusive])?;
+            let mut list = Vec::new();
+            while let Some(row) = rows.next()? {
+                list.push(row_to_memory(row)?);
+            }
+            Ok(list)
+        })
+        .await?
+    }
+
+    /// 读取该 session 当前最大 seq（无记录返回 0）
+    async fn load_max_seq(&self, session_id: &str) -> Result<i64> {
+        let session_id = session_id.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || -> Result<i64> {
+            let guard = conn.lock();
+            let seq: i64 = guard
+                .query_row(
+                    "SELECT COALESCE(MAX(seq), 0) FROM session_memory WHERE session_id = ?1",
+                    rusqlite::params![session_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            Ok(seq)
+        })
+        .await?
+    }
 }
 
-/// session_memory 行 → MemoryMessage
-fn row_to_memory(row: &Row<'_>) -> Result<MemoryMessage> {
-    Ok(MemoryMessage {
+/// session_memory 行 → SessionMemoryMessage
+fn row_to_memory(row: &Row<'_>) -> Result<SessionMemoryMessage> {
+    Ok(SessionMemoryMessage {
         role: row.get("role")?,
         content: row.get("content")?,
         tool_name: row.get("tool_name")?,
@@ -220,7 +304,7 @@ impl SessionMemoryRepository for SqliteSessionMemoryRepository {
         &self,
         session_id: &str,
         limit: usize,
-    ) -> Result<Vec<MemoryMessage>> {
+    ) -> Result<Vec<SessionMemoryMessage>> {
         self.load_messages(session_id, limit, false).await
     }
 
@@ -228,11 +312,36 @@ impl SessionMemoryRepository for SqliteSessionMemoryRepository {
         &self,
         session_id: &str,
         limit: usize,
-    ) -> Result<Vec<MemoryMessage>> {
+    ) -> Result<Vec<SessionMemoryMessage>> {
         self.load_messages(session_id, limit, true).await
     }
 
-    async fn append_messages(&self, session_id: &str, msgs: &[MemoryMessage]) -> Result<()> {
+    async fn load_recent_user_messages(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<SessionMemoryMessage>> {
+        self.load_user_messages(session_id, limit).await
+    }
+
+    async fn load_messages_range(
+        &self,
+        session_id: &str,
+        from_seq_exclusive: i64,
+        to_seq_inclusive: i64,
+    ) -> Result<Vec<SessionMemoryMessage>> {
+        Self::load_messages_range(self, session_id, from_seq_exclusive, to_seq_inclusive).await
+    }
+
+    async fn load_max_seq(&self, session_id: &str) -> Result<i64> {
+        Self::load_max_seq(self, session_id).await
+    }
+
+    async fn append_messages(
+        &self,
+        session_id: &str,
+        msgs: &[SessionMemoryMessage],
+    ) -> Result<()> {
         let session_id = session_id.to_string();
         let rows: Vec<(
             String,

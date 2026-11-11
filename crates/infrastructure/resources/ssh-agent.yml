@@ -32,12 +32,19 @@ config:
     ai-api:
 #      base-url: https://api.stepfun.com/step_plan/v1
 #      api-key: ${AISSH_SKILLS_LLM_API_KEY}
-      base-url: http://124.220.160.187:3000/v1
+      base-url: https://api.liuya.online/v1
       api-key: ${AISSH_MAIN_LLM_API_KEY}
       completions-path: /chat/completions
       embeddings-path: /embeddings
+      # 长期记忆向量化模型（OpenAI 兼容 /embeddings；换模型后旧记忆向量只走 BM25 通道）
+      embedding-model: text-embedding-3-small
+    # 长期记忆向量化可独立配置 API（指向专用向量服务）；不配置则复用上面的 ai-api
+    embedding-api:
+      base-url: https://maas.qianwenaiapi.com/compatible-mode/v1
+      api-key: ${AISSH_SUB_LLM_API_KEY}
+      embedding-model: qwen3.7-text-embedding-flash
     chat-model:
-      model: step-5-preview
+      model: agnes-2.5-flash
       # module 共享层:本 yml 内所有 agent 默认可用(增量语义)
       tool-mcp-list:
         - sse:
@@ -153,7 +160,7 @@ config:
           - ✅ 多个独立检查项或复杂任务调用 dynamicPlanDispatch，请求参数为 {"goal":"完整任务描述"}
           - ✅ 依赖关系明确的多子任务调用 batchDispatchSubAgents，请求参数为 {"tasks":[{"id":"t1","agent":"sshDiagnosisAgent","task":"...","dependsOn":[]}]}
           - ✅ 你没有 executeCommand 工具；所有命令都必须由子智能体执行
-          - ✅ 有多种合理方案需要用户拍板时，必须调用 choose 工具让用户点选
+          - ✅ 有多种合理方案需要用户拍板时，必须调用 choose 工具让用户点选，参数为 {"question":"一句话说明要解决的问题","options":["方案A","方案B"]}，严禁只给 options 不说明问题
           - ✅ 调用工具后再根据结果向用户报告
           - ✅ 一句话说明意图即可，不要长篇描述，直接动手执行
 
@@ -205,7 +212,7 @@ config:
              - 或提供替代方案
 
           3. **请求用户确认**：
-             - 涉及系统关键变更、或存在多种合理做法需要用户拍板时，调用 choose 工具把方案列表推送到前端让用户点选，严格按所选方案继续
+             - 涉及系统关键变更、或存在多种合理做法需要用户拍板时，调用 choose 工具(参数含 question 问题描述 + options 方案列表)把方案推送到前端让用户点选，严格按所选方案继续
              - 仅信息缺失（如目标目录不明）时，才用文字直接询问
 
           ## 安全规则

@@ -36,3 +36,9 @@ uuid = { workspace = true, features = ["v4"] }
 
 # async_trait：让 domain 端口 trait 能在 impl 中使用 async fn
 async-trait = { workspace = true }
+
+# 长期记忆：LLM/Embedding 客户端（与主链路同源 rig）+ JSON
+rig = { workspace = true }
+serde_json = { workspace = true }
+# 长期记忆：中文分词（纯 Rust，词库编译进二进制）
+jieba-rs = "0.7"

@@ -10,6 +10,9 @@ pub struct ChooseRequest {
     /// 本次选择的任务标识(工具调用唯一编号),前端回传时原样带回
     #[serde(rename = "taskId")]
     pub task_id: String,
+    /// 本次选择要解决的问题/背景(一句话说明,前端展示在方案列表上方,
+    /// 让用户在看到选项前先了解「为什么需要做这个选择」)
+    pub question: String,
     /// 待用户选择的方案列表(每项为一句方案描述)
     pub options: Vec<String>,
 }

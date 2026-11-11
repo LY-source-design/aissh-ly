@@ -78,6 +78,9 @@ pub struct AgentInfo {
 #[serde(rename_all = "kebab-case")]
 pub struct Module {
     pub ai_api: AiApi,
+    /// 长期记忆向量化专用 API（可选）；未配置时降级复用 [ai_api]
+    #[serde(default)]
+    pub embedding_api: Option<AiApi>,
     pub chat_model: ChatModel,
     /// 智能体定义列表（对应 Java Module.Agents）
     #[serde(default)]
@@ -134,6 +137,9 @@ pub struct AiApi {
     pub completions_path: String,
     #[serde(default = "default_embeddings_path")]
     pub embeddings_path: String,
+    /// 长期记忆向量化模型名（OpenAI 兼容 `/embeddings`；换模型后旧记忆向量只走 BM25）
+    #[serde(default = "default_embedding_model")]
+    pub embedding_model: String,
 }
 
 fn default_completions_path() -> String {
@@ -142,6 +148,10 @@ fn default_completions_path() -> String {
 
 fn default_embeddings_path() -> String {
     "/v1/embeddings".to_string()
+}
+
+fn default_embedding_model() -> String {
+    "text-embedding-3-small".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]

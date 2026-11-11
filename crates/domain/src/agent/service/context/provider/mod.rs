@@ -5,7 +5,9 @@
 //! ContextService 在 build_prompt_context 中按 order 降序调用各 provider。
 
 pub mod intent;
+pub mod long_memory;
 pub mod milestone;
+pub mod recent_user;
 pub mod system_info;
 
 use async_trait::async_trait;

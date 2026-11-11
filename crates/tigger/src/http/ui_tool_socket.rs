@@ -83,6 +83,7 @@ impl UiChoiceChannel for UiSocketHub {
         let frame = serde_json::json!({
             "type": "choose_request",
             "taskId": req.task_id,
+            "question": req.question,
             "options": req.options,
         })
         .to_string();
