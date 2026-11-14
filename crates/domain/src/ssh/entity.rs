@@ -234,3 +234,74 @@ pub struct FileContent {
     /// 内容是否因超过 max_bytes 被截断
     pub truncated: bool,
 }
+
+/// 内存/交换分区用量（字节 + 百分比）
+#[derive(Debug, Clone, Default)]
+pub struct MemUsage {
+    /// 已用字节数
+    pub used: u64,
+    /// 总字节数
+    pub total: u64,
+    /// 用量百分比（0-100，total 为 0 时为 0）
+    pub percent: f64,
+}
+
+/// 网络接口速率（经两次采样差值计算，单位：字节/秒）
+#[derive(Debug, Clone)]
+pub struct NetInfo {
+    /// 接口名（取流量最大的非 lo 网口，如 eth0）
+    pub iface: String,
+    /// 下行速率（字节/秒）
+    pub rx_bps: u64,
+    /// 上行速率（字节/秒）
+    pub tx_bps: u64,
+}
+
+/// 磁盘挂载点用量
+#[derive(Debug, Clone)]
+pub struct DiskInfo {
+    /// 挂载路径
+    pub path: String,
+    /// 可用字节数
+    pub avail: u64,
+    /// 总字节数
+    pub total: u64,
+    /// 用量百分比（0-100）
+    pub percent: f64,
+}
+
+/// Top 进程条目
+#[derive(Debug, Clone)]
+pub struct ProcInfo {
+    /// 物理内存占用（MB）
+    pub mem_mb: f64,
+    /// CPU 占用百分比
+    pub cpu_percent: f64,
+    /// 命令名
+    pub command: String,
+}
+
+/// 服务器性能状态快照（exec 通道一次采集，对应 ServerStatsPanel）
+#[derive(Debug, Clone)]
+pub struct ServerStats {
+    /// 服务端 IP（hostname -I 首个地址）
+    pub ip: String,
+    /// 系统运行秒数（/proc/uptime 第一列）
+    pub uptime_secs: u64,
+    /// 1/5/15 分钟平均负载
+    pub load: [f64; 3],
+    /// CPU 用量（两次 /proc/stat 采样差值计算）
+    pub cpu: MemUsage,
+    /// 内存用量
+    pub mem: MemUsage,
+    /// 交换分区用量
+    pub swap: MemUsage,
+    /// 主网口速率
+    pub net: NetInfo,
+    /// 本机回环延迟（毫秒；ping 不可用时为 None）
+    pub latency_ms: Option<f64>,
+    /// 磁盘挂载点列表（最多 8 条）
+    pub disks: Vec<DiskInfo>,
+    /// Top 进程列表（最多 5 条）
+    pub procs: Vec<ProcInfo>,
+}

@@ -6,6 +6,7 @@ pub mod command_guard;
 pub mod connection_service;
 pub mod file_guard;
 pub mod file_service;
+pub mod system_stats;
 pub mod terminal_service;
 
 pub use command_guard::{
@@ -17,4 +18,5 @@ pub use file_guard::{
     DangerPathRule, DangerPathRuleConfig, FileGuard, FileGuardConfig,
 };
 pub use file_service::{apply_edit, EditError, SshFileService};
+pub use system_stats::{build_stats_command, parse_server_stats};
 pub use terminal_service::{generate_session_id, SshTerminalService};

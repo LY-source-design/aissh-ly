@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use domain::ssh::{DiskInfo, MemUsage, NetInfo, ProcInfo, ServerStats};
+
 // ============================================================================
 // 请求 DTO
 // ============================================================================
@@ -389,6 +391,130 @@ pub struct FileListResponse {
 #[derive(Debug, Serialize)]
 pub struct FileChangeDirResponse {
     pub path: String,
+}
+
+// ============================================================================
+// 服务器性能状态 DTO（ServerStatsPanel，字段名与前端 TS 对齐 camelCase）
+// ============================================================================
+
+/// 服务器性能状态查询请求
+#[derive(Debug, Deserialize)]
+pub struct SystemStatsRequest {
+    #[serde(rename = "connectionId")]
+    pub connection_id: String,
+}
+
+/// 内存/交换/CPU 用量响应（字节；CPU 的 used/total 为采样间隔 jiffies 差值）
+#[derive(Debug, Serialize)]
+pub struct MemUsageResponse {
+    pub used: u64,
+    pub total: u64,
+    pub percent: f64,
+}
+
+/// 网络接口速率响应（rx_bps/tx_bps 为字节/秒）
+#[derive(Debug, Serialize)]
+pub struct NetInfoResponse {
+    pub iface: String,
+    #[serde(rename = "rxBps")]
+    pub rx_bps: u64,
+    #[serde(rename = "txBps")]
+    pub tx_bps: u64,
+}
+
+/// 磁盘挂载点用量响应
+#[derive(Debug, Serialize)]
+pub struct DiskInfoResponse {
+    pub path: String,
+    pub avail: u64,
+    pub total: u64,
+    pub percent: f64,
+}
+
+/// Top 进程响应
+#[derive(Debug, Serialize)]
+pub struct ProcInfoResponse {
+    #[serde(rename = "memMb")]
+    pub mem_mb: f64,
+    #[serde(rename = "cpuPercent")]
+    pub cpu_percent: f64,
+    pub command: String,
+}
+
+/// 服务器性能状态响应
+#[derive(Debug, Serialize)]
+pub struct SystemStatsResponse {
+    pub ip: String,
+    #[serde(rename = "uptimeSecs")]
+    pub uptime_secs: u64,
+    /// 1/5/15 分钟平均负载
+    pub load: [f64; 3],
+    pub cpu: MemUsageResponse,
+    pub mem: MemUsageResponse,
+    pub swap: MemUsageResponse,
+    pub net: NetInfoResponse,
+    #[serde(rename = "latencyMs", skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<f64>,
+    pub disks: Vec<DiskInfoResponse>,
+    pub procs: Vec<ProcInfoResponse>,
+}
+
+impl From<ServerStats> for SystemStatsResponse {
+    fn from(s: ServerStats) -> Self {
+        SystemStatsResponse {
+            ip: s.ip,
+            uptime_secs: s.uptime_secs,
+            load: s.load,
+            cpu: s.cpu.into(),
+            mem: s.mem.into(),
+            swap: s.swap.into(),
+            net: s.net.into(),
+            latency_ms: s.latency_ms,
+            disks: s.disks.into_iter().map(Into::into).collect(),
+            procs: s.procs.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<MemUsage> for MemUsageResponse {
+    fn from(m: MemUsage) -> Self {
+        MemUsageResponse {
+            used: m.used,
+            total: m.total,
+            percent: m.percent,
+        }
+    }
+}
+
+impl From<NetInfo> for NetInfoResponse {
+    fn from(n: NetInfo) -> Self {
+        NetInfoResponse {
+            iface: n.iface,
+            rx_bps: n.rx_bps,
+            tx_bps: n.tx_bps,
+        }
+    }
+}
+
+impl From<DiskInfo> for DiskInfoResponse {
+    fn from(d: DiskInfo) -> Self {
+        DiskInfoResponse {
+            path: d.path,
+            avail: d.avail,
+            total: d.total,
+            percent: d.percent,
+        }
+    }
+}
+
+impl From<ProcInfo> for ProcInfoResponse {
+    fn from(p: ProcInfo) -> Self {
+        ProcInfoResponse {
+            mem_mb: p.mem_mb,
+            cpu_percent: p.cpu_percent,
+            command: p.command,
+        }
+    }
 }
 
 // ============================================================================

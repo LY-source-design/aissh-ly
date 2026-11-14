@@ -23,7 +23,10 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use domain::ssh::{AuthType, ConnectionStatus, FileEntry, SshConnection, SshConnectionConfig};
+use domain::ssh::{
+    build_stats_command, parse_server_stats, AuthType, ConnectionStatus, FileEntry, SshConnection,
+    SshConnectionConfig,
+};
 
 use crate::http::agent_controller::AppState;
 use crate::http::dto::*;
@@ -72,6 +75,8 @@ pub fn ssh_routes() -> Router<AppState> {
         .route("/api/v1/ssh/terminal/exec", post(exec_command))
         // exec 模式：复用连接开独立 exec channel，不影响终端会话输入输出流
         .route("/api/v1/ssh/terminal/exec_channel", post(exec_command_channel))
+        // 服务器性能状态采集（exec 通道，前端 ServerStatsPanel 每 3s 轮询）
+        .route("/api/v1/ssh/system_stats", post(system_stats))
         .route("/api/v1/ssh/terminal/write", post(write_terminal))
         .route("/api/v1/ssh/terminal/read", get(read_terminal))
         .route("/api/v1/ssh/terminal/resize", post(resize_terminal))
@@ -579,6 +584,39 @@ async fn exec_command_channel(
                 Json(ApiResponse::<TerminalExecResponse>::err(
                     "0001",
                     format!("执行命令失败: {}", msg),
+                ))
+                .into_response()
+            }
+        }
+    }
+}
+
+/// 10c. 服务器性能状态采集（exec 模式）
+///
+/// 复用 connectionId 对应的已建立 SSH 连接，经独立 exec channel 执行
+/// [`build_stats_command`] 采集命令（CPU/内存/交换/负载/磁盘/网络/延迟/Top 进程），
+/// 解析为结构化指标；与终端会话输入输出流完全隔离，采集与终端互不干扰。
+async fn system_stats(
+    State(state): State<AppState>,
+    Json(req): Json<SystemStatsRequest>,
+) -> impl IntoResponse {
+    match state
+        .ssh_terminal_service
+        .execute_command_exec(&req.connection_id, &build_stats_command())
+        .await
+    {
+        Ok(output) => {
+            let stats = parse_server_stats(&output);
+            Json(ApiResponse::ok(SystemStatsResponse::from(stats))).into_response()
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if is_param_error(&msg) {
+                Json(ApiResponse::<SystemStatsResponse>::err("0002", msg)).into_response()
+            } else {
+                Json(ApiResponse::<SystemStatsResponse>::err(
+                    "0001",
+                    format!("采集服务器状态失败: {}", msg),
                 ))
                 .into_response()
             }
