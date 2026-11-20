@@ -1,0 +1,1182 @@
+.aiChat {
+  width: 100%;
+  height: 100%;
+  background: var(--trae-bg-sidebar);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  position: relative;
+}
+
+.header {
+  height: 34px;
+  flex: 0 0 34px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px 0 14px;
+  /* 去除底部分割线 */
+  position: relative;
+}
+
+.title {
+  flex: 1;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  color: var(--trae-fg-muted);
+}
+
+.actions {
+  display: flex;
+  gap: 2px;
+}
+
+.iconBtn {
+  padding: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  color: var(--trae-fg-muted);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.iconBtn:hover:not(:disabled) {
+  background: var(--trae-bg-hover);
+  color: var(--trae-fg);
+  border-color: transparent;
+}
+
+.iconBtn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.historyPanel {
+  position: absolute;
+  top: 34px;
+  right: 6px;
+  width: 280px;
+  background: var(--trae-bg-panel);
+  border: 1px solid var(--trae-border-light);
+  border-radius: 8px;
+  box-shadow: var(--trae-shadow-pop);
+  z-index: 20;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 4px;
+}
+
+.historyTitle {
+  padding: 8px 10px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--trae-fg-muted);
+}
+
+.historyEmpty {
+  padding: 16px;
+  color: var(--trae-fg-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+/* 历史会话加载失败（后端不可达 / 返回非 0000） */
+.historyError {
+  padding: 12px 10px;
+  color: var(--trae-error);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.historyItem {
+  padding: 8px 10px;
+  cursor: pointer;
+  border-radius: 6px;
+  transition: background 0.12s;
+}
+
+.historyItem:hover {
+  background: var(--trae-bg-hover);
+}
+
+.historyItem.active {
+  background: var(--trae-bg-active);
+}
+
+.historyItemTitle {
+  color: var(--trae-fg);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.historyItemMeta {
+  color: var(--trae-fg-muted);
+  font-size: 11px;
+  margin-top: 2px;
+}
+
+/* 消息流：增加呼吸感 */
+.messages {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.empty {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--trae-fg-muted);
+}
+
+.emptyIcon {
+  color: #4a4a4a;
+}
+
+.emptyTitle {
+  color: var(--trae-fg);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.emptySub {
+  font-size: 12px;
+}
+
+/* 消息行 */
+.msgRow {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  max-width: 100%;
+}
+
+/* AI：纵向文本流，无气泡 */
+.msgAi {
+  flex-direction: column;
+  gap: 6px;
+  align-items: stretch;
+}
+
+.msgAiHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.msgAiIcon {
+  color: var(--trae-accent);
+}
+
+.msgAiName {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--trae-fg);
+}
+
+.msgMeta {
+  font-size: 11px;
+  color: var(--trae-fg-muted);
+  margin-left: auto;
+}
+
+/* 用户：右对齐，极浅灰气泡，圆角 12px */
+.msgUser {
+  justify-content: flex-end;
+}
+
+.msgBubble {
+  position: relative;
+  max-width: 85%;
+  word-wrap: break-word;
+  white-space: pre-wrap;
+  font-size: 13px;
+  line-height: 1.6;
+  /* 允许选中消息文本，覆盖全局 user-select: none，
+     支持长按选中文字 + Ctrl+C / 右键菜单复制（剪切等） */
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* AI 无气泡背景，直接文本流 */
+.msgBubbleAi {
+  background: transparent;
+  max-width: 100%;
+  color: var(--trae-fg);
+  padding: 0;
+}
+
+/* 用户浅灰气泡 */
+.msgUser .msgBubble {
+  background: var(--trae-bubble-user);
+  border-radius: 12px;
+  padding: 8px 12px;
+  color: var(--trae-fg);
+}
+
+.msgContent {
+  color: inherit;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* 单条消息复制按钮：默认隐藏，悬浮消息气泡时显示 */
+.copyBtn {
+  position: absolute;
+  bottom: -22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--trae-fg-muted);
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s, background 0.12s, color 0.12s;
+}
+
+.msgBubble:hover .copyBtn {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.copyBtn:hover {
+  background: var(--trae-bg-hover);
+  color: var(--trae-fg);
+}
+
+/* 用户气泡：复制按钮右对齐 */
+.msgUser .copyBtn {
+  right: 0;
+}
+
+/* AI 文本流：复制按钮左对齐 */
+.msgBubbleAi .copyBtn {
+  left: 0;
+}
+
+/* 悬浮输入区 */
+.inputArea {
+  flex: 0 0 auto;
+  /* 去除顶部分割线，依靠间距与明度差 */
+  background: var(--trae-bg-sidebar);
+  padding: 8px 12px 14px;
+  position: relative;
+}
+
+/* 输入框容器：智能体选择与发送按钮嵌入其中 */
+.inputBox {
+  position: relative;
+  background: var(--trae-bg-panel);
+  border: 1px solid var(--trae-border-light);
+  border-radius: 12px;
+  box-shadow: var(--trae-shadow-float);
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+
+.inputBox:focus-within {
+  border-color: var(--trae-accent);
+  box-shadow: var(--trae-shadow-float),
+    0 0 0 1px rgba(74, 158, 255, 0.25);
+}
+
+/* textarea 撑满容器，底部留出工具栏空间 */
+.inputBox textarea {
+  width: 100%;
+  /* 高度约为原来的三倍（原 44px → 132px） */
+  min-height: 132px;
+  max-height: 500px;
+  background: transparent;
+  border: none;
+  padding: 12px 14px 44px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--trae-fg);
+  border-radius: 12px;
+  outline: none;
+  font-family: inherit;
+  resize: none;
+}
+
+.inputBox textarea::placeholder {
+  color: var(--trae-fg-muted);
+}
+
+/* 底部工具栏：智能体选择居左，测试用例选择 + 发送按钮居右，底部齐平 */
+.inputBar {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* 右侧按钮组：测试用例下拉框 + 发送按钮 */
+.rightActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+/* 测试用例下拉选择框 */
+.caseSelect {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  background: var(--trae-bg-app);
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--trae-fg);
+  cursor: pointer;
+  transition: background 0.12s;
+  outline: none;
+  max-width: 130px;
+}
+
+.caseSelect:hover {
+  background: var(--trae-bg-light);
+  border-color: var(--trae-border-light);
+}
+
+.agentSelector {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  background: var(--trae-bg-app);
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--trae-fg);
+  cursor: pointer;
+  transition: background 0.12s;
+  height: 28px;
+}
+
+.agentSelector:hover {
+  background: var(--trae-bg-light);
+}
+
+.agentName {
+  max-width: 140px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agentMenu {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  width: 260px;
+  background: var(--trae-bg-panel);
+  border: 1px solid var(--trae-border-light);
+  border-radius: 8px;
+  box-shadow: var(--trae-shadow-pop);
+  z-index: 30;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 4px;
+}
+
+.agentItem {
+  padding: 8px 10px;
+  cursor: pointer;
+  border-radius: 6px;
+  transition: background 0.12s;
+}
+
+.agentItem:hover {
+  background: var(--trae-bg-hover);
+}
+
+.agentItem.active {
+  background: var(--trae-bg-active);
+}
+
+.agentItemName {
+  color: var(--trae-fg-bright);
+  font-size: 13px;
+}
+
+.agentItemModel {
+  color: var(--trae-warn);
+  font-size: 11px;
+  font-family: var(--trae-font-mono);
+  margin-top: 2px;
+}
+
+.agentItemDesc {
+  color: var(--trae-fg-muted);
+  font-size: 11px;
+  margin-top: 2px;
+}
+
+/* 发送按钮：嵌入输入框右下，与智能体选择底部齐平 */
+.send {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  background: var(--trae-accent);
+  border: 1px solid var(--trae-accent);
+  color: #fff;
+  border-radius: 8px;
+}
+
+.send:hover:not(:disabled) {
+  background: var(--trae-accent-hover);
+  border-color: var(--trae-accent-hover);
+}
+
+.send:disabled {
+  background: var(--trae-bg-light);
+  border-color: transparent;
+  color: var(--trae-fg-muted);
+  box-shadow: none;
+}
+
+/* 流式接收时：发送按钮切换为红色终止按钮 */
+.sendStop {
+  background: var(--trae-error);
+  border-color: var(--trae-error);
+  color: var(--trae-fg-bright);
+}
+
+.sendStop:hover:not(:disabled) {
+  background: var(--trae-error);
+  border-color: var(--trae-error);
+  opacity: 0.88;
+}
+
+/* ===== AI 回复 Markdown 渲染 =====
+ * 作用域：.markdown 内由 react-markdown 生成的元素
+ * 风格：对齐 Trae 暗色主题，紧凑排版（小行距 + 小段距），代码块以等宽字体呈现
+ */
+.markdown {
+  font-size: 13px;
+  /* 行高 1.5：与 IDE/编辑器正文风格一致，避免行距过远 */
+  line-height: 1.5;
+  color: var(--trae-fg);
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+  /* AI 回复 Markdown 区域允许选中文字，便于 Ctrl+C / 右键复制 */
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* 重置段落与首尾间距，避免多段回复时间距过大 */
+.markdown > :first-child {
+  margin-top: 0;
+}
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+
+/* 段落：仅保留极小上下间距，相邻段之间视觉紧凑 */
+.markdown p {
+  margin: 4px 0;
+}
+
+/* 标题：与正文间留 6px，标题本身更接近正文 */
+.markdown h1,
+.markdown h2,
+.markdown h3,
+.markdown h4,
+.markdown h5,
+.markdown h6 {
+  color: var(--trae-fg-bright);
+  font-weight: 600;
+  line-height: 1.3;
+  margin: 10px 0 4px;
+}
+.markdown h1 {
+  font-size: 17px;
+}
+.markdown h2 {
+  font-size: 15px;
+}
+.markdown h3 {
+  font-size: 14px;
+}
+.markdown h4,
+.markdown h5,
+.markdown h6 {
+  font-size: 13px;
+}
+
+/* 列表：保留缩进，子项间极紧凑 */
+.markdown ul,
+.markdown ol {
+  margin: 4px 0;
+  padding-left: 22px;
+}
+.markdown ul {
+  list-style: disc;
+}
+.markdown ol {
+  list-style: decimal;
+}
+.markdown li {
+  margin: 2px 0;
+  /* 与同级文本行高一致，避免列表行距更宽 */
+  line-height: 1.5;
+}
+.markdown li > ul,
+.markdown li > ol {
+  margin: 2px 0;
+}
+
+/* GFM 任务列表：去除默认圆点，勾选框与文本对齐 */
+.markdown li:has(> input[type="checkbox"]) {
+  list-style: none;
+  margin-left: -18px;
+}
+.markdown input[type="checkbox"] {
+  margin-right: 6px;
+  transform: translateY(1px);
+}
+
+/* 行内代码：浅色块、等宽字体 */
+.markdown code {
+  font-family: var(--trae-font-mono);
+  font-size: 12px;
+  background: var(--trae-bg-app);
+  color: var(--trae-warn);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+/* 代码块：深背景、横向滚动、避免撑破气泡 */
+.markdown pre {
+  background: var(--trae-bg-app);
+  border: 1px solid var(--trae-border-light);
+  border-radius: 6px;
+  padding: 8px 10px;
+  overflow-x: auto;
+  margin: 6px 0;
+}
+.markdown pre code {
+  background: transparent;
+  color: var(--trae-fg);
+  padding: 0;
+  font-size: 12px;
+  /* 代码块用 1.45 行高，比正文略紧凑 */
+  line-height: 1.45;
+  white-space: pre;
+}
+
+/* 引用块：左侧细条强调，文字弱化 */
+.markdown blockquote {
+  border-left: 3px solid var(--trae-border-light);
+  padding: 2px 10px;
+  margin: 6px 0;
+  color: var(--trae-fg-muted);
+}
+
+/* 链接：强调色，悬停加深 */
+.markdown a {
+  color: var(--trae-accent);
+  text-decoration: none;
+}
+.markdown a:hover {
+  color: var(--trae-accent-hover);
+  text-decoration: underline;
+}
+
+/* 行内强调：粗体高亮，斜体保持 */
+.markdown strong {
+  color: var(--trae-fg-bright);
+  font-weight: 600;
+}
+.markdown em {
+  font-style: italic;
+}
+
+/* 删除线（GFM） */
+.markdown del {
+  color: var(--trae-fg-muted);
+}
+
+/* 表格：紧凑、细线分隔，表头加粗 */
+.markdown table {
+  border-collapse: collapse;
+  margin: 6px 0;
+  font-size: 12px;
+  width: 100%;
+}
+.markdown th,
+.markdown td {
+  border: 1px solid var(--trae-border-light);
+  padding: 4px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+.markdown th {
+  background: var(--trae-bg-app);
+  color: var(--trae-fg-bright);
+  font-weight: 600;
+}
+
+/* 水平分割线：弱化，不抢视觉 */
+.markdown hr {
+  border: none;
+  border-top: 1px solid var(--trae-border-light);
+  margin: 8px 0;
+}
+
+/* 图片：限制最大宽度，避免超出气泡 */
+.markdown img {
+  max-width: 100%;
+  border-radius: 6px;
+}
+
+/* 行内代码不换行，避免破坏气泡 */
+.markdown p code {
+  white-space: nowrap;
+}
+
+/* ===== 工具调用卡片（sink: tool_call / tool_result） ===== */
+/* 卡片：默认调用中态（中性背景）；done 后变绿/灰 */
+.toolCard {
+  margin: 6px 0;
+  background: var(--trae-bg-panel);
+  border: 1px solid var(--trae-border-light);
+  border-left: 3px solid var(--trae-fg-muted);
+  border-radius: 6px;
+  overflow: hidden;
+  font-size: var(--trae-font-size-sm);
+}
+
+/* 完成态：左侧条变绿，整体偏灰 */
+.toolCardDone {
+  border-left-color: var(--trae-success);
+  background: var(--trae-bg-hover);
+}
+
+.toolCardHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.toolIcon {
+  font-size: 13px;
+  line-height: 1;
+}
+
+.toolName {
+  font-weight: 600;
+  color: var(--trae-fg);
+}
+
+.toolStatus {
+  color: var(--trae-fg-muted);
+  font-size: var(--trae-font-size-xs);
+}
+
+.toolChev {
+  margin-left: auto;
+  color: var(--trae-fg-muted);
+  transition: transform 0.12s;
+}
+
+.toolChevOpen {
+  transform: rotate(180deg);
+}
+
+.toolBody {
+  padding: 6px 8px 8px;
+  border-top: 1px solid var(--trae-border-light);
+}
+
+.toolSection {
+  margin-top: 4px;
+}
+
+.toolSection:first-child {
+  margin-top: 0;
+}
+
+.toolLabel {
+  display: block;
+  color: var(--trae-fg-muted);
+  font-size: var(--trae-font-size-xs);
+  margin-bottom: 2px;
+}
+
+.toolPre {
+  margin: 0;
+  padding: 6px 8px;
+  background: var(--trae-bg-app);
+  border-radius: 4px;
+  color: var(--trae-fg);
+  font-family: var(--trae-font-mono);
+  font-size: var(--trae-font-size-xs);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 200px;
+  overflow: auto;
+}
+
+/* 折叠态结果摘要：单行截断 */
+.toolSummary {
+  padding: 0 8px 5px;
+  color: var(--trae-fg-muted);
+  font-size: var(--trae-font-size-xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ===== 子代理透出：派发卡 / 子分组 / 嵌套工具卡（设计文档 6.3）===== */
+/* 派发卡（第一层）：强调色左条，与普通工具卡区分 */
+.dispatchCard {
+  margin: 6px 0;
+  background: var(--trae-bg-panel);
+  border: 1px solid var(--trae-border-light);
+  border-left: 3px solid var(--trae-accent);
+  border-radius: 6px;
+  overflow: hidden;
+  font-size: var(--trae-font-size-sm);
+}
+
+.dispatchCardDone {
+  border-left-color: var(--trae-success);
+  background: var(--trae-bg-hover);
+}
+
+.dispatchCardFailed {
+  border-left-color: var(--trae-error);
+  background: var(--trae-bg-hover);
+}
+
+.dispatchHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.dispatchIcon {
+  font-size: 13px;
+  line-height: 1;
+}
+
+/* 派发模式徽标：弱化强调色底 */
+.dispatchMode {
+  padding: 0 5px;
+  border: 1px solid var(--trae-accent-dim);
+  border-radius: 3px;
+  color: var(--trae-accent);
+  font-size: var(--trae-font-size-xs);
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.dispatchCount {
+  color: var(--trae-fg-muted);
+  font-size: var(--trae-font-size-xs);
+  white-space: nowrap;
+}
+
+/* 失败任务数徽标 */
+.dispatchFailedCount {
+  padding: 0 5px;
+  border: 1px solid var(--trae-error);
+  border-radius: 3px;
+  color: var(--trae-error);
+  font-size: var(--trae-font-size-xs);
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.dispatchBody {
+  padding: 6px 8px 8px;
+  border-top: 1px solid var(--trae-border-light);
+}
+
+/* 子分组（第二层）：左侧细线表示从属关系 */
+.subGroup {
+  margin: 6px 0 6px 4px;
+  background: var(--trae-bg-panel);
+  border: 1px solid var(--trae-border-light);
+  border-left: 2px solid var(--trae-fg-muted);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.subGroupDone {
+  border-left-color: var(--trae-success);
+}
+
+.subGroupFailed {
+  border-left-color: var(--trae-error);
+}
+
+.subGroupHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.subGroupIcon {
+  font-size: 12px;
+  line-height: 1;
+}
+
+.subGroupAgent {
+  font-weight: 600;
+  color: var(--trae-fg);
+  font-size: var(--trae-font-size-sm);
+}
+
+.subGroupTaskId {
+  color: var(--trae-fg-muted);
+  font-size: var(--trae-font-size-xs);
+}
+
+.subGroupTask {
+  padding: 0 8px 4px;
+  color: var(--trae-fg-muted);
+  font-size: var(--trae-font-size-xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.subGroupBody {
+  padding: 6px 8px 8px;
+  border-top: 1px solid var(--trae-border-light);
+}
+
+/* 嵌套工具卡（第三层）：缩进 + 字号降级 */
+.nestedTool {
+  margin-left: 8px;
+  font-size: var(--trae-font-size-xs);
+}
+
+/* 思考摘要：多行展示（不截断） */
+.reasoningSummary {
+  padding: 4px 6px;
+  color: var(--trae-fg-muted);
+  font-size: var(--trae-font-size-xs);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ===== token 用量（debug） ===== */
+.tokenUsage {
+  margin-top: 6px;
+  color: var(--trae-fg-muted);
+  font-size: var(--trae-font-size-xs);
+  font-family: var(--trae-font-mono);
+  user-select: text;
+}
+
+/* ===== 红色错误提示 + 停止按钮 ===== */
+.errorBlock {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 6px 8px;
+  background: rgba(244, 135, 113, 0.12);
+  border: 1px solid var(--trae-error);
+  border-radius: 6px;
+}
+
+.errorText {
+  flex: 1;
+  color: var(--trae-error);
+  font-size: var(--trae-font-size-sm);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+.stopBtn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  background: var(--trae-error);
+  border-color: var(--trae-error);
+  color: var(--trae-fg-bright);
+  font-size: var(--trae-font-size-xs);
+  border-radius: 4px;
+}
+
+.stopBtn:hover {
+  opacity: 0.88;
+}
+
+/* ===== 方案选择面板（WebSocket choose_request / choose_response） ===== */
+/* 多个待选任务纵向堆叠，位于发送输入框上方 */
+.chooseStack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.choosePanel {
+  background: var(--trae-bg-panel);
+  border: 1px solid var(--trae-border-light);
+  border-radius: 12px;
+  box-shadow: var(--trae-shadow-float);
+  padding: 10px;
+}
+
+.chooseTitle {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--trae-fg);
+  margin-bottom: 8px;
+}
+
+/* 问题描述：本次选择要解决的问题（choose 工具的 question 参数） */
+.chooseQuestion {
+  font-size: 12px;
+  color: var(--trae-fg-muted);
+  line-height: 1.5;
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  background: var(--trae-bg-app);
+  border-radius: 8px;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.chooseList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* 单个方案项：整行可点击，与 Trae 方案选择列表一致 */
+.chooseItem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  background: var(--trae-bg-app);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--trae-fg);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.chooseItem:hover {
+  background: var(--trae-bg-hover);
+}
+
+.chooseItemActive {
+  background: var(--trae-bg-active);
+  border-color: var(--trae-accent);
+}
+
+/* 序号徽标：A/B/C… 或「其他」的 + */
+.chooseIndex {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  background: var(--trae-bg-light);
+  color: var(--trae-fg-muted);
+  font-size: 11px;
+  font-family: var(--trae-font-mono);
+}
+
+.chooseItemActive .chooseIndex {
+  background: var(--trae-accent);
+  color: #fff;
+}
+
+.chooseText {
+  flex: 1;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+/* 「其他」自定义输入框 */
+.chooseInput {
+  width: 100%;
+  padding: 8px 10px;
+  background: var(--trae-bg-app);
+  border: 1px solid var(--trae-accent);
+  border-radius: 8px;
+  color: var(--trae-fg);
+  font-size: 13px;
+  outline: none;
+  font-family: inherit;
+}
+
+.chooseInput::placeholder {
+  color: var(--trae-fg-muted);
+}
+
+.chooseActions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+
+.chooseConfirm {
+  padding: 6px 16px;
+  background: var(--trae-accent);
+  border: 1px solid var(--trae-accent);
+  border-radius: 8px;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s, opacity 0.12s;
+}
+
+.chooseConfirm:hover:not(:disabled) {
+  background: var(--trae-accent-hover);
+  border-color: var(--trae-accent-hover);
+}
+
+.chooseConfirm:disabled {
+  background: var(--trae-bg-light);
+  border-color: transparent;
+  color: var(--trae-fg-muted);
+  cursor: not-allowed;
+}
+
+/* ===== 命令执行审批面板（WebSocket command_approval_request） ===== */
+/* 多个待审批命令纵向堆叠，位于方案选择面板上方 */
+.approvalStack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.approvalPanel {
+  background: var(--trae-bg-panel);
+  border: 1px solid var(--trae-border-light);
+  border-radius: 12px;
+  box-shadow: var(--trae-shadow-float);
+  padding: 10px;
+}
+
+.approvalTitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--trae-fg);
+  margin-bottom: 8px;
+}
+
+/* 拦截模式徽标（confirm_all→全量审查 / rules→规则审查） */
+.approvalModeBadge {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--trae-bg-light);
+  border: 1px solid var(--trae-border-light);
+  color: var(--trae-fg-muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+/* 待执行命令原文：等宽字体 + 底色块，与终端观感一致 */
+.approvalCommand {
+  padding: 8px 10px;
+  background: var(--trae-bg-app);
+  border: 1px solid var(--trae-border-light);
+  border-radius: 8px;
+  color: var(--trae-fg);
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: all;
+}
+
+.approvalReason {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--trae-fg-muted);
+}
+
+.approvalActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.approvalReject,
+.approvalApprove {
+  padding: 6px 16px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s, opacity 0.12s;
+}
+
+.approvalReject {
+  background: var(--trae-bg-light);
+  border: 1px solid var(--trae-border-light);
+  color: var(--trae-error);
+}
+
+.approvalReject:hover {
+  opacity: 0.85;
+}
+
+.approvalApprove {
+  background: var(--trae-accent);
+  border: 1px solid var(--trae-accent);
+  color: #fff;
+}
+
+.approvalApprove:hover {
+  background: var(--trae-accent-hover);
+  border-color: var(--trae-accent-hover);
+}

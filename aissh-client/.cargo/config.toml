@@ -1,0 +1,13 @@
+# 仅作用于本项目的 crates.io 镜像配置（国内直连 crates.io 易超时）
+# 如需恢复默认源，删除本文件即可
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+
+[registries.rsproxy]
+index = "sparse+https://rsproxy.cn/index/"
+
+[net]
+git-fetch-with-cli = true

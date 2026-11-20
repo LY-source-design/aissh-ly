@@ -1,0 +1,37 @@
+# ============================================================================
+# Skills 技能书示例 agent
+# tool-skills-list 从 resource 目录加载 SKILL.md（frontmatter: name + description）
+# resource 路径基于 ArmoryFactory 注入的 SkillLoaderConfig.resource_base 解析
+# ============================================================================
+config:
+  app-name: skills-agent
+  agent:
+    agent-id: skills-agent
+    agent-name: Skills 演示 Agent
+    agent-desc: 演示 Skills 渐进披露装配的智能体
+  module:
+    ai-api:
+      base-url: https://api.stepfun.com/v1
+      api-key: ${AISSH_SKILLS_LLM_API_KEY}
+      completions-path: /chat/completions
+      embeddings-path: /embeddings
+    chat-model:
+      model: step-5-preview
+      # Skills 技能书（可选）：resource 路径基于 SkillLoaderConfig.resource_base 解析
+      # 目录约定 agent/skills/{app-name}/common = 该 app 的全局技能；{app-name}/{agent-name} = 该 agent 隔离技能
+      # 本演示 yml 直接复用 sshAgent 的全局技能目录
+      tool-skills-list:
+        - type: resource
+          path: agent/skills/sshAgent/common
+    # 智能体配置
+    agents:
+      - name: skillsOperator
+        description: Skills 渐进披露演示智能体，先由 Skill 工具发现技能清单，再按需拉取技能全文
+        instruction: |
+          你是 Skills 演示助手。当任务匹配 Skill 工具描述中的某个技能时，
+          调用 Skill 工具并传入 skill_name 获取技能全文，然后按技能步骤执行。
+        output-key: skill_result
+    # 运行器配置
+    runner:
+      agent-name: skillsOperator
+      plugin-name-list: []

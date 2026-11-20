@@ -1,0 +1,44 @@
+.statusBar {
+  height: 24px;
+  flex: 0 0 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+  /* 去饱和：与主背景统一，仅以轻微上浮明度区分 */
+  background: var(--trae-bg-statusbar);
+  color: var(--trae-fg-muted);
+  font-size: 11px;
+  font-family: var(--trae-font-mono);
+  user-select: none;
+  border-top: 1px solid #2c2c2c;
+}
+
+.left,
+.right {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  height: 18px;
+  border-radius: 4px;
+  cursor: default;
+  white-space: nowrap;
+  color: var(--trae-fg-muted);
+  transition: background 0.12s, color 0.12s;
+}
+
+.item:hover {
+  background: var(--trae-bg-hover);
+  color: var(--trae-fg);
+}
+
+.dot {
+  color: var(--trae-success);
+}

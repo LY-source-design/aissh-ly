@@ -1,0 +1,39 @@
+/* 左侧窄图标导航栏（44px 竖栏） */
+.rail {
+  width: 44px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 8px 0;
+  gap: 4px;
+  background: var(--trae-bg-sidebar);
+  border-right: 1px solid var(--trae-border-light);
+}
+
+.railBtn {
+  width: 36px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--trae-fg-muted);
+  cursor: pointer;
+  transition:
+    background 0.12s,
+    color 0.12s;
+}
+
+.railBtn:hover {
+  background: var(--trae-bg-hover);
+  color: var(--trae-fg);
+}
+
+.railBtn.active {
+  color: var(--trae-fg-bright);
+  background: var(--trae-bg-active);
+}

@@ -1,0 +1,65 @@
+[workspace]
+members = [
+    "crates/app",
+    "crates/infrastructure",
+    "crates/api",
+    "crates/tigger",
+    "crates/domain",
+    "crates/agent_runtime",
+    "crates/types",
+]
+resolver = "2"
+
+[workspace.dependencies]
+# web 框架
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["full"] }
+
+# 序列化
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+
+# 日志
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# agent框架
+rig = { version = "0.42", features = ["rmcp"] }
+anyhow = "1.0"
+rmcp = { version = "2.2", features = ["client", "transport-streamable-http-client-reqwest", "transport-io", "transport-child-process"] }
+http = "1"
+
+# HTTP 客户端(legacy SSE transport 用)
+reqwest = { version = "0.12", features = ["stream"] }
+sse-stream = "0.2"
+uuid = { version = "1", features = ["v4"] }
+tokio-stream = "0.1"
+
+# async 工具
+async-trait = "0.1"
+futures = "0.3"
+parking_lot = "0.12"
+
+# 正则(命令拦截校验规则匹配)
+regex = "1"
+
+# SSH 客户端(纯 Rust,tokio 原生)
+# 注意: 关闭 default(aws-lc-rs 需 nasm), 改用 ring 后端
+# (ring 的 crates.io 包自带预生成 .o, 无需 nasm/perl), 关闭 aws-lc-rs
+russh = { version = "0.63", default-features = false, features = ["flate2", "rsa", "ring"] }
+# ssh-key 仍为预发布版本, 与 russh 0.63 锁定的版本保持一致
+ssh-key = "=0.7.0-rc.11"
+# PKCS#1/PKCS#8(RSA) PEM 私钥解析: 兼容 openssl genrsa/genpkey 等非 OpenSSH 格式
+# rsa 版本须与 ssh-key 内部依赖一致(0.10.0-rc.18), 否则类型不互通
+rsa = "=0.10.0-rc.18"
+pem-rfc7468 = "1"
+
+# 本地数据库(SQLite,bundled 自动编译 C 源码,零外部依赖)
+rusqlite = { version = "0.40", features = ["bundled"] }
+
+# 凭据加密(AES-256-GCM)
+aes-gcm = "0.11"
+
+# HTTP 中间件(CORS 等)
+tower-http = { version = "0.6", features = ["cors"] }

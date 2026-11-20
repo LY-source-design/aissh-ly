@@ -1,0 +1,148 @@
+/* ===== Trae / Cursor 风格全局变量与基础样式 ===== */
+/* 设计原则：拒绝纯黑，以明度差异区分层级，去边框化，强调色克制 */
+
+:root {
+  /* 颜色 - 对齐 Trae / VSCode 暗色主题（深灰蓝色调，拒绝纯黑） */
+  --trae-bg-app: #1e1e1e;        /* 一级背景：应用整体背景（终端区） */
+  --trae-bg-sidebar: #252526;    /* 二级背景：侧边栏（左/右面板） */
+  --trae-bg-panel: #2d2d2d;      /* 三级背景：弹层/卡片/悬浮态 */
+  --trae-bg-input: #2d2d2d;      /* 输入框背景（与卡片同级） */
+  --trae-bg-hover: #2a2d2e;      /* 列表项悬停 */
+  --trae-bg-active: #37373d;    /* 选中列表项（克制） */
+  --trae-bg-light: #3c3c3c;      /* 次级悬停 */
+  --trae-bg-statusbar: #1e1e1e;  /* 状态栏背景（去饱和，与主背景统一） */
+
+  /* 文本 */
+  --trae-fg: #d4d4d4;            /* 主文本 */
+  --trae-fg-muted: #969696;      /* 次要文本 */
+  --trae-fg-bright: #ffffff;     /* 高亮文本 */
+
+  /* 强调与状态色（低饱和度，克制使用） */
+  --trae-accent: #4a9eff;        /* 主强调色：低饱和淡蓝 */
+  --trae-accent-hover: #6fb2ff;
+  --trae-accent-dim: #2a3f5f;    /* 强调色弱化态（选中竖条/光标） */
+  --trae-error: #f48771;
+  --trae-success: #4ec9b0;
+  --trae-warn: #dcdcaa;
+
+  /* 边框（仅用于必要的输入框聚焦等场景，模块间不再使用实线分割） */
+  --trae-border: transparent;
+  --trae-border-light: #3e3e3e;
+
+  /* 对话气泡 */
+  --trae-bubble-ai: transparent;        /* AI：无气泡，文本流 */
+  --trae-bubble-user: #333333;          /* 用户：极浅灰气泡 */
+
+  /* 字体 */
+  --trae-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI",
+    "PingFang SC", "Microsoft YaHei", sans-serif;
+  --trae-font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas,
+    "Courier New", monospace;
+  --trae-font-size: 13px;
+  --trae-font-size-sm: 12px;
+  --trae-font-size-xs: 11px;
+
+  /* 阴影：用于悬浮输入框/弹层，增强层次感 */
+  --trae-shadow-float: 0 4px 16px rgba(0, 0, 0, 0.28);
+  --trae-shadow-pop: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
+
+body {
+  font-family: var(--trae-font-sans);
+  font-size: var(--trae-font-size);
+  color: var(--trae-fg);
+  background: var(--trae-bg-app);
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font-family: inherit;
+  font-size: inherit;
+  color: var(--trae-fg);
+  background: transparent;
+  border: 1px solid transparent;
+  padding: 4px 10px;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+
+button:hover:not(:disabled) {
+  background: var(--trae-bg-hover);
+}
+
+button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+input,
+textarea,
+select {
+  font-family: inherit;
+  font-size: var(--trae-font-size);
+  color: var(--trae-fg);
+  background: var(--trae-bg-input);
+  border: 1px solid transparent;
+  padding: 6px 8px;
+  border-radius: 4px;
+  outline: none;
+  width: 100%;
+}
+
+input:focus,
+textarea:focus,
+select:focus {
+  border-color: var(--trae-accent);
+}
+
+label {
+  color: var(--trae-fg-muted);
+  font-size: var(--trae-font-size-sm);
+  display: block;
+  margin-bottom: 4px;
+}
+
+/* 滚动条：隐藏轨道，仅保留细窄滑块，Hover 时显现 */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 4px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.16);
+  background-clip: padding-box;
+  border: 2px solid transparent;
+}
+/* 滚动区域内悬浮时才显现滑块 */
+*:hover::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.1);
+  background-clip: padding-box;
+  border: 2px solid transparent;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}

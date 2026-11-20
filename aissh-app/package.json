@@ -1,0 +1,24 @@
+{
+  "name": "aissh-app",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build:bridge": "vite build --config vite.bridge.config.ts",
+    "build:web": "npm --prefix web run build",
+    "inject": "node scripts/inject.mjs",
+    "build": "npm run build:web && npm run build:bridge && npm run inject",
+    "pack:resources": "node scripts/pack-resources.mjs",
+    "build:release": "npm run build && tauri build --no-bundle && npm run pack:resources",
+    "dev": "npm run build && tauri dev",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "typescript": "~5.8.3",
+    "vite": "^7.0.4"
+  }
+}

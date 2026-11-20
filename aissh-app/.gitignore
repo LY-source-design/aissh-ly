@@ -1,0 +1,24 @@
+# 构建产物与依赖
+node_modules/
+dist/
+build/
+web/dist/
+web/node_modules/
+server/target/
+src-tauri/target/
+src-tauri/gen/
+resources-extract/
+aissh-resources.zip
+
+# 本地数据库（运行时落 app_data_dir，勿提交）
+*.db
+*.db-shm
+*.db-wal
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
+
+# 日志
+*.log

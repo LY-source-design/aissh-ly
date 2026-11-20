@@ -1,0 +1,29 @@
+# command_guard — AI 命令拦截校验规则
+#
+# 语义:
+#   - 本文件存在且 rules 显式提供时,整体替换代码内置默认规则(不合并);
+#   - rules 省略/为空或缺文件时,回落代码内置默认规则(见 domain command_guard.rs DEFAULT_RULES);
+#   - 解析失败或正则编译失败时,回落内置规则并在启动日志告警(不阻断启动)。
+#
+# 注意:拦截模式(confirm_all / rules / allow_all)不在此配置 ——
+#   由前端在对话输入区选择,随每次 chat 请求上传,服务端按 sessionId 暂存。
+#
+# pattern 为正则(大小写不敏感),对整串命令文本匹配(含 ;/&&/管道组合场景)。
+
+rules:
+  - name: 删除根目录
+    pattern: '\brm\s+(-[a-zA-Z]+\s+)*/(\*|\s|$)'
+  - name: 直接写块设备
+    pattern: '\bof=/dev/(sd|hd|nvme|vd|xvd)[a-z0-9]*'
+  - name: 重定向写块设备
+    pattern: '>\s*/dev/(sd|hd|nvme|vd|xvd)[a-z0-9]*'
+  - name: 格式化文件系统
+    pattern: '\bmkfs(\.\w+)?\b'
+  - name: 关机/重启
+    pattern: '\b(shutdown|poweroff|halt|reboot)\b'
+  - name: Fork 炸弹
+    pattern: ':\(\)\s*\{\s*:\|:&\s*\}\s*;\s*:'
+  - name: 递归放开根目录权限
+    pattern: '\bchmod\s+(-[a-zA-Z]+\s+)*(777|a\+rwx)\s+/(\*|\s|$)'
+  - name: 远程脚本管道执行
+    pattern: '\b(curl|wget)\b[^|;&]*\|\s*(sudo\s+)?(ba|z|fi)?sh\b'

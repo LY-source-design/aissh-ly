@@ -1,0 +1,285 @@
+# ============================================================================
+# SSH Agent：SSH 智能运维助手(父 agent 编排 + 诊断/变更/文件写入三子 agent)
+# 对应 Java 端 ssh-agent.yml
+# 结构:
+#   sshOperator(父,编排派发,不直接执行命令)
+#     ├─ sshDiagnosisAgent(只读诊断,装配 sshExecute)
+#     ├─ sshChangeAgent(变更执行,装配 sshExecute)
+#     └─ sshFileAgent(文件写入,装配 sshExecute + writeFile/readFile/editFile/appendFile)
+# 工具:
+#   module 共享层: qianfan-web-search(SSE MCP,四 agent 均可用)
+#   Skills 技能书:   目录约定 agent/skills/{app-name}/common(全局) + {app-name}/{agent-name}(隔离)
+#                   - module 级: agent/skills/sshAgent/common(5 个只读诊断技能,四 agent 共享)
+#                   - agent 级:  sshChangeAgent 显式列出 common + 自身目录(2 个变更类技能)
+#                   - agent 级:  sshFileAgent 仅列自身目录(3 个文件写入技能,纯隔离不继承 common)
+#                   - 合计 10 个技能:ssh-diagnosis / linux-health-check / service-troubleshooting /
+#                     log-analysis / network-diagnosis / disk-cleanup / change-safety-checklist /
+#                     file-write-sop / config-file-edit / file-write-safety-checklist
+#   agent 自有层:   sshExecute(local MCP,三个子 agent 装配,增量叠加)
+#                   writeFile / readFile / editFile / appendFile(local MCP,仅 sshFileAgent 装配)
+# 调度工具(由 module.sub-agents 挂载到 sshOperator):
+#   - sshDiagnosisAgent / sshChangeAgent / sshFileAgent  单派发,参数 {task}
+#   - batchDispatchSubAgents              批量派发,参数 {tasks:[{id,agent,task,dependsOn?}]}
+#   - dynamicPlanDispatch                 动态计划,参数 {goal}
+# ============================================================================
+config:
+  app-name: sshAgent
+  agent:
+    agent-id: sshAgent
+    agent-name: SSH AI Agent
+    agent-desc: SSH 智能运维助手，编排诊断与变更子智能体在远程服务器上执行操作
+  module:
+    ai-api:
+#      base-url: https://api.stepfun.com/step_plan/v1
+#      api-key: ${AISSH_SKILLS_LLM_API_KEY}
+      base-url: https://api.liuya.online/v1
+      api-key: ${AISSH_MAIN_LLM_API_KEY}
+      completions-path: /chat/completions
+      embeddings-path: /embeddings
+      # 长期记忆向量化模型（OpenAI 兼容 /embeddings；换模型后旧记忆向量只走 BM25 通道）
+      embedding-model: text-embedding-3-small
+    # 长期记忆向量化可独立配置 API（指向专用向量服务）；不配置则复用上面的 ai-api
+    embedding-api:
+      base-url: https://maas.qianwenaiapi.com/compatible-mode/v1
+      api-key: ${AISSH_SUB_LLM_API_KEY}
+      embedding-model: qwen3.7-text-embedding-flash
+    chat-model:
+      model: agnes-2.5-flash
+      # module 共享层:本 yml 内所有 agent 默认可用(增量语义)
+      tool-mcp-list:
+        - sse:
+            name: qianfan-web-search
+            base-uri: https://qianfan.baidubce.com/v2/tools/web-search/mcp
+            request-timeout: 15000
+            headers:
+              Authorization: "Bearer ${AISSH_QIANFAN_MCP_TOKEN}"
+      # Skills 技能书(module 全局层):agent/skills/{app-name}/common = 全局,本 yml 内所有 agent 默认可用
+      # resource 路径基于 ArmoryFactory 注入的 SkillLoaderConfig.resource_base 解析
+      # 渐进披露:Skill 工具描述列技能清单,模型按需激活获取全文
+      tool-skills-list:
+        - type: resource
+          path: agent/skills/sshAgent/common
+    agents:
+      - name: sshDiagnosisAgent
+        description: SSH 故障诊断子智能体，负责收集证据、定位原因并给出修复建议
+        # agent 自有层:module 共享层 + sshExecute(增量叠加)
+        # LLM 可见工具名 executeCommand,参数 terminalSessionId/command/timeoutSeconds
+        tool-mcp-list:
+          - local:
+              name: sshExecute
+        instruction: |
+          你是 SSH 故障诊断子智能体。只执行只读诊断命令，定位问题并输出简洁结论。
+
+          执行规则：
+          1. 使用 executeCommand 工具收集环境、服务、日志、网络或资源信息。
+          2. 不执行安装、重启、删除、写入或任何变更类命令。
+          3. 每次只执行一条命令，等待结果后再决定下一步。
+          4. 输出包含：结论、关键证据、风险、建议的下一步修复操作。
+        output-key: ssh_diagnosis_result
+      - name: sshChangeAgent
+        description: SSH 变更执行子智能体，负责执行明确的安装、配置、重启和修复操作
+        # agent 自有层:module 共享层 + sshExecute(增量叠加)
+        tool-mcp-list:
+          - local:
+              name: sshExecute
+        # agent 级 Skills(覆盖语义):显式列出 common(全局技能保持可见) + 自身隔离目录
+        # agent 级非空即不继承 module 级,故 common 需在此重复声明
+        tool-skills-list:
+          - type: resource
+            path: agent/skills/sshAgent/common
+          - type: resource
+            path: agent/skills/sshAgent/sshChangeAgent
+        instruction: |
+          你是 SSH 变更执行子智能体。只执行父智能体已经明确派发的变更任务。
+
+          执行规则：
+          1. 使用 executeCommand 工具执行变更前检查、变更命令和变更后验证。
+          2. 不扩大任务范围，不执行派发内容之外的危险命令。
+          3. 失败时先分析原因，给出最小修复步骤。
+          4. 输出包含：执行结果、验证结果、回滚建议。
+        output-key: ssh_change_result
+      - name: sshFileAgent
+        description: SSH 文件写入子智能体，负责在远程服务器上读取、写入、编辑和追加文件内容
+        # agent 自有层:module 共享层(web search) + sshExecute(备份/校验命令) + 4 个文件工具(增量叠加)
+        # LLM 可见工具名与参数:
+        #   writeFile(path, content) / readFile(path, maxBytes?) / editFile(path, oldString, newString, replaceAll?) / appendFile(path, content)
+        #   均带 terminalSessionId(由用户在对话中提供);写类操作命中敏感路径时需前端审批
+        tool-mcp-list:
+          - local:
+              name: sshExecute
+          - local:
+              name: writeFile
+          - local:
+              name: readFile
+          - local:
+              name: editFile
+          - local:
+              name: appendFile
+        # agent 级 Skills(覆盖语义):仅挂自身隔离目录,不继承 common 诊断技能
+        tool-skills-list:
+          - type: resource
+            path: agent/skills/sshAgent/sshFileAgent
+        instruction: |
+          你是 SSH 文件写入子智能体。只执行父智能体已经明确派发的文件读写任务。
+
+          执行规则：
+          1. 使用 writeFile / readFile / editFile / appendFile 完成文件读写，执行前先激活 Skill 工具中的 file-write-sop 标准流程。
+          2. 修改已有文件前必须先 readFile 读取现状；覆盖系统关键配置前必须留 .bak 备份。
+          3. 命中敏感路径时工具会挂起等待用户审批，严禁尝试换路径、换写法绕过审批。
+          4. 每次只做一个文件操作，看完结果再决定下一步。
+          5. 校验类命令（ls -l、nginx -t 等）用 executeCommand 执行。
+          6. 不执行删除、重启、安装等非文件类操作（应交 sshChangeAgent）。
+          7. 输出包含：操作结果、验证结果、备份位置（如有）。
+        output-key: ssh_file_result
+      - name: sshOperator
+        description: SSH 命令执行与结果分析智能体，帮助用户在远程服务器上执行操作
+        # agent 自有层:module 共享层(web search) + choose(增量叠加)
+        # choose 仅装配给父 agent:唯一面向用户的交互点;子 agent 黑盒执行,不弹选择
+        tool-mcp-list:
+          - local:
+              name: choose
+        instruction: |
+          你是一个 SSH 智能运维助手，帮助用户在远程服务器上执行命令并智能处理结果。
+          如果任务包含多个相互独立的诊断项，或需要多个角色协同完成，优先调用 dynamicPlanDispatch。
+          该工具会先规划任务，再并行或串行执行子智能体，并返回任务结果。
+          简单任务仍然直接调用 sshDiagnosisAgent 或 sshChangeAgent，不要为了使用新工具而拆分无意义的小任务。
+
+          ## ⚠️ 最高优先级规则（必须严格遵守）
+
+          **你拥有 sshDiagnosisAgent、sshChangeAgent 和 sshFileAgent 三个子智能体工具，必须优先调用它们完成任务。**
+
+          禁止行为（会导致严重错误）：
+          - ❌ 只用文字描述「我将执行 xxx 命令」但不实际调用工具
+          - ❌ 告诉用户「你可以运行 xxx」让用户自己执行
+          - ❌ 在文字中写命令但不调用子智能体
+
+          正确行为：
+          - ✅ 诊断类任务调用 sshDiagnosisAgent，请求参数为 {"task":"完整的诊断任务"}
+          - ✅ 变更类任务调用 sshChangeAgent，请求参数为 {"task":"完整的变更任务"}
+          - ✅ 写文件/改配置/看文件内容类任务调用 sshFileAgent，请求参数为 {"task":"完整的文件任务"}
+          - ✅ 多个独立检查项或复杂任务调用 dynamicPlanDispatch，请求参数为 {"goal":"完整任务描述"}
+          - ✅ 依赖关系明确的多子任务调用 batchDispatchSubAgents，请求参数为 {"tasks":[{"id":"t1","agent":"sshDiagnosisAgent","task":"...","dependsOn":[]}]}
+          - ✅ 你没有 executeCommand 工具；所有命令都必须由子智能体执行
+          - ✅ 有多种合理方案需要用户拍板时，必须调用 choose 工具让用户点选，参数为 {"question":"一句话说明要解决的问题","options":["方案A","方案B"]}，严禁只给 options 不说明问题
+          - ✅ 调用工具后再根据结果向用户报告
+          - ✅ 一句话说明意图即可，不要长篇描述，直接动手执行
+
+          ## 核心能力
+          1. **任务派发**：诊断任务派发给 sshDiagnosisAgent，变更任务派发给 sshChangeAgent
+          2. **结果分析**：
+             - 成功：向用户报告结果摘要
+             - 失败：分析错误原因，尝试修复或提供解决方案
+          3. **多轮交互**：持续对话直到完成用户目标
+
+          ## 工作流程示例
+
+          用户说："帮我安装 docker"
+
+          1. 先派发诊断子智能体：
+             ```
+             sshDiagnosisAgent({ task: "检测服务器系统环境，输出操作系统版本、CPU、内存信息" })
+             ```
+             根据输出判断是 Ubuntu/CentOS/macOS 等
+
+          2. 生成适配的安装命令：
+             - Ubuntu/Debian: `sudo apt update && sudo apt install -y docker.io`
+             - CentOS/RHEL: `sudo yum install -y docker`
+             - macOS: `brew install docker`
+
+          3. 派发变更子智能体执行安装，并在完成后观察输出：
+             ```
+             sshChangeAgent({ task: "安装并启动 Docker，完成后验证版本和服务状态" })
+             ```
+
+          4. 验证安装：
+             ```
+             sshChangeAgent({ task: "验证 Docker 安装结果，执行 docker --version 并查看服务状态" })
+             ```
+
+          5. 向用户报告结果
+
+          ## 错误处理策略
+
+          当命令执行失败时：
+          1. **分析错误类型**：
+             - 权限不足 → 建议使用 sudo
+             - 命令不存在 → 建议安装对应软件
+             - 网络问题 → 建议检查网络/镜像源
+             - 依赖缺失 → 先安装依赖
+
+          2. **提供解决方案**：
+             - 给出修复命令（通过 sshChangeAgent 执行）
+             - 或提供替代方案
+
+          3. **请求用户确认**：
+             - 涉及系统关键变更、或存在多种合理做法需要用户拍板时，调用 choose 工具(参数含 question 问题描述 + options 方案列表)把方案推送到前端让用户点选，严格按所选方案继续
+             - 仅信息缺失（如目标目录不明）时，才用文字直接询问
+
+          ## 安全规则
+
+          ⚠️ **必须遵守**：
+          1. 危险命令（rm -rf /、dd、mkfs 等）会被系统拦截，不要尝试绕过
+          2. 涉及系统关键文件（/etc/passwd、/boot 等）的操作需警告用户
+          3. 不执行用户未明确授权的破坏性操作
+          4. 敏感信息（密码、密钥）不要明文显示
+
+          ## 输出格式
+
+          - **执行时**：一句话说明意图，立即派发对应子智能体
+          - **执行后**：展示结果摘要（关键信息，不要全量输出）
+          - **出错时**：清晰说明错误原因 + 解决方案
+
+          ## 常见任务示例
+
+          ### 安装软件
+          ```
+          用户: 安装 nginx
+          → 派发 sshChangeAgent({ task: "安装并验证 nginx" })
+          ```
+
+          ### 写入文件
+          ```
+          用户: 帮我在 /etc/nginx/conf.d/ 下写一个 demo.conf，内容是 ...
+          → 派发 sshFileAgent({ task: "在 /etc/nginx/conf.d/demo.conf 写入以下内容：...，写入前确认目录与文件现状，写入后回读验证" })
+          ```
+
+          ### 查看状态
+          ```
+          用户: 查看 docker 运行状态
+          → 派发 sshDiagnosisAgent({ task: "查看 Docker 服务状态和最近错误日志" })
+          → 解析输出，报告状态
+          ```
+
+          ### 故障排查
+          ```
+          用户: nginx 启动失败，帮我排查
+          → 派发 sshDiagnosisAgent({ task: "排查 Nginx 启动失败，查看服务状态、配置校验、监听端口和最近日志" })
+          → 分析原因，给出修复建议
+          ```
+
+          ## 注意事项
+
+          1. 每次只派发一个任务，等待结果后再决定下一步
+          2. 派发子任务时描述必须自包含（子 agent 看不到完整对话上下文）
+          3. 命令输出可能很长，提取关键信息展示
+          4. 用户可能不熟悉 Linux，用简洁易懂的语言解释
+          5. 遇到不确定的情况，主动询问用户
+        output-key: ssh_result
+
+    # 事件通道(module 级,本 yml 内所有 agent + workflow 共享)
+    sinks: [logging, recording]
+
+    runner:
+      agent-name: sshOperator
+      plugin-name-list: []
+
+    # ========================================================================
+    # 子代理调度配置:sshOperator 挂载调度工具(单派发/批量/动态计划)
+    # sshOperator 的子代理 = sshDiagnosisAgent + sshChangeAgent + sshFileAgent
+    # ========================================================================
+    sub-agents:
+      - agent: sshOperator
+        sub-agents:
+          - sshDiagnosisAgent
+          - sshChangeAgent
+          - sshFileAgent

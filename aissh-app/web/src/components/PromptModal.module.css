@@ -1,0 +1,137 @@
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 300;
+}
+
+.dialog {
+  background: var(--trae-bg-panel);
+  border: 1px solid var(--trae-border-light);
+  border-radius: 8px;
+  width: 420px;
+  max-width: 92vw;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  box-shadow: var(--trae-shadow-pop);
+}
+
+.header {
+  height: 40px;
+  flex: 0 0 40px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px 0 16px;
+  font-weight: 600;
+  color: var(--trae-fg-bright);
+  font-size: 13px;
+}
+
+.iconBtn {
+  padding: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  color: var(--trae-fg-muted);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.iconBtn:hover {
+  background: var(--trae-bg-hover);
+  color: var(--trae-fg);
+}
+
+.body {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+}
+
+.message {
+  font-size: 12px;
+  color: var(--trae-fg-muted);
+  line-height: 1.6;
+  word-break: break-all;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.field label {
+  font-size: 12px;
+  color: var(--trae-fg-muted);
+}
+
+.field input {
+  width: 100%;
+}
+
+.footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--trae-border-light);
+}
+
+.primary {
+  background: var(--trae-accent);
+  border: 1px solid var(--trae-accent);
+  color: #fff;
+  padding: 6px 18px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.12s;
+  font-size: 13px;
+}
+
+.primary:hover:not(:disabled) {
+  background: var(--trae-accent-hover);
+  border-color: var(--trae-accent-hover);
+}
+
+.primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.danger {
+  background: var(--trae-error);
+  border-color: var(--trae-error);
+}
+
+.danger:hover:not(:disabled) {
+  background: #e06c52;
+  border-color: #e06c52;
+}
+
+.ghost {
+  background: transparent;
+  border: 1px solid var(--trae-border-light);
+  color: var(--trae-fg-muted);
+  padding: 6px 14px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+  font-size: 13px;
+}
+
+.ghost:hover {
+  background: var(--trae-bg-hover);
+  color: var(--trae-fg);
+}

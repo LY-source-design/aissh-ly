@@ -1,0 +1,449 @@
+/* ===== 远程文件资源管理器（对齐 FileExplorerPanel.tsx）===== */
+
+.root {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  position: relative;
+  background: var(--trae-bg-app);
+  color: var(--trae-fg);
+  font-size: var(--trae-font-size-sm);
+  overflow: hidden;
+}
+
+/* 未连接占位 */
+.placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--trae-fg-muted);
+  font-size: 13px;
+}
+
+.placeholderHint {
+  font-size: var(--trae-font-size-xs);
+  color: var(--trae-fg-muted);
+  opacity: 0.8;
+}
+
+/* 导航栏：折叠 / 后退 / 上级 / 地址栏 / 刷新 */
+.navRow {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--trae-border-light);
+}
+
+.iconBtn {
+  width: 26px;
+  height: 26px;
+  flex: 0 0 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  color: var(--trae-fg-muted);
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.iconBtn:hover:not(:disabled) {
+  background: var(--trae-bg-light);
+  border-color: var(--trae-border-light);
+  color: var(--trae-fg-bright);
+}
+
+.iconBtn:active:not(:disabled) {
+  background: var(--trae-bg-active);
+}
+
+.iconBtn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.addrWrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 4px;
+}
+
+.addrInput {
+  height: 24px;
+  padding: 0 8px;
+  font-size: var(--trae-font-size-sm);
+  font-family: var(--trae-font-mono);
+}
+
+/* 操作栏：搜索 + 上传 / 下载 / 新建目录 */
+.actionRow {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--trae-border-light);
+}
+
+.searchWrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 220px;
+}
+
+.searchInput {
+  height: 24px;
+  padding: 0 8px;
+  font-size: var(--trae-font-size-sm);
+}
+
+.toolBtn {
+  min-height: 26px;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 3px 9px;
+  font-size: var(--trae-font-size-xs);
+  color: var(--trae-fg-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.toolBtn:hover:not(:disabled) {
+  background: var(--trae-bg-light);
+  border-color: var(--trae-border-light);
+  color: var(--trae-fg-bright);
+}
+
+.toolBtn:active:not(:disabled) {
+  background: var(--trae-bg-active);
+}
+
+.toolBtn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* 错误横幅 */
+.errorBar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px 5px 12px;
+  background: rgba(244, 135, 113, 0.08);
+  border-bottom: 1px solid var(--trae-border-light);
+}
+
+.errorText {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--trae-font-size-xs);
+  color: var(--trae-error);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.errorClose {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  background: transparent;
+  border: none;
+  color: var(--trae-error);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.errorClose:hover {
+  background: rgba(244, 135, 113, 0.15);
+}
+
+/* 主体：左目录树 + 右文件表格 */
+.body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  position: relative;
+}
+
+.tree {
+  flex: 0 0 240px;
+  min-width: 0;
+  overflow: auto;
+  padding: 4px 0;
+  border-right: 1px solid var(--trae-border-light);
+}
+
+.treeRow {
+  display: flex;
+  align-items: center;
+  height: 24px;
+  padding-right: 6px;
+  font-size: var(--trae-font-size-sm);
+  color: var(--trae-fg);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.treeRow:hover {
+  background: var(--trae-bg-hover);
+}
+
+.treeCurrent {
+  background: var(--trae-bg-active);
+  color: var(--trae-fg-bright);
+}
+
+/* 拖拽放置目标高亮（表格目录行 / 目录树节点）；复合选择器保证压过选中态 */
+.tr.trDropTarget,
+.tr.trDropTarget:hover,
+.treeRow.treeDropTarget,
+.treeRow.treeDropTarget:hover {
+  background: var(--trae-accent-dim);
+  outline: 1px dashed var(--trae-accent);
+  outline-offset: -1px;
+}
+
+.twisty {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--trae-fg-muted);
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.twisty:hover:not(:disabled) {
+  color: var(--trae-fg);
+}
+
+.twisty:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.twistyOpen {
+  transform: rotate(90deg);
+}
+
+.twistyLoading {
+  font-size: 10px;
+  letter-spacing: 1px;
+  color: var(--trae-fg-muted);
+}
+
+.treeIcon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  margin-right: 4px;
+  color: var(--trae-accent);
+}
+
+.treeLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 右：文件表格 */
+.tableWrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: auto;
+  position: relative;
+}
+
+.fileTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--trae-font-size-sm);
+}
+
+.th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  text-align: left;
+  font-weight: 500;
+  font-size: var(--trae-font-size-xs);
+  color: var(--trae-fg-muted);
+  height: 26px;
+  padding: 0 8px;
+  background: var(--trae-bg-app);
+  border-bottom: 1px solid var(--trae-border-light);
+  white-space: nowrap;
+}
+
+.tr {
+  cursor: default;
+}
+
+.tr:hover {
+  background: var(--trae-bg-hover);
+}
+
+.trSelected,
+.trSelected:hover {
+  background: var(--trae-bg-active);
+}
+
+.td {
+  height: 24px;
+  padding: 0 8px;
+  color: var(--trae-fg);
+  white-space: nowrap;
+  border-bottom: 1px solid rgba(62, 62, 62, 0.4);
+}
+
+.tdName {
+  max-width: 0;
+  width: 40%;
+}
+
+.nameIcon {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 6px;
+  vertical-align: middle;
+  color: var(--trae-accent);
+}
+
+.nameText {
+  vertical-align: middle;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tdMono {
+  font-family: var(--trae-font-mono);
+  color: var(--trae-fg-muted);
+}
+
+.loading,
+.empty {
+  padding: 16px;
+  text-align: center;
+  font-size: var(--trae-font-size-sm);
+  color: var(--trae-fg-muted);
+}
+
+/* 右键上下文菜单 */
+.contextMenu {
+  position: fixed;
+  z-index: 50;
+  min-width: 120px;
+  background: var(--trae-bg-panel);
+  border: 1px solid var(--trae-border-light);
+  border-radius: 6px;
+  box-shadow: var(--trae-shadow-pop);
+  padding: 4px;
+}
+
+.menuItem {
+  display: block;
+  width: 100%;
+  text-align: left;
+  height: 26px;
+  padding: 0 10px;
+  font-size: var(--trae-font-size-sm);
+  color: var(--trae-fg);
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.menuItem:hover:not(:disabled) {
+  background: var(--trae-bg-hover);
+}
+
+.menuItem:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.menuSep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--trae-border-light);
+}
+
+/* 主机文件拖入提示遮罩（pointer-events: none，避免阻挡坐标命中测试） */
+.dropOverlay {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  background: rgba(74, 158, 255, 0.06);
+  border: 1px dashed var(--trae-accent);
+  border-radius: 6px;
+}
+
+.dropOverlayBox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  font-size: var(--trae-font-size-sm);
+  color: var(--trae-fg-bright);
+  background: var(--trae-bg-panel);
+  border: 1px solid var(--trae-border-light);
+  border-radius: 8px;
+  box-shadow: var(--trae-shadow-pop);
+  max-width: 80%;
+}
+
+.dropOverlayBox span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 滚动条（暗色细条，与整体风格一致） */
+.tree::-webkit-scrollbar,
+.tableWrap::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.tree::-webkit-scrollbar-thumb,
+.tableWrap::-webkit-scrollbar-thumb {
+  background: #424242;
+  border: 2px solid var(--trae-bg-app);
+  border-radius: 6px;
+}
+
+.tree::-webkit-scrollbar-thumb:hover,
+.tableWrap::-webkit-scrollbar-thumb:hover {
+  background: #4f4f4f;
+}

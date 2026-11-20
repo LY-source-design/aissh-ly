@@ -1,0 +1,127 @@
+/* 自定义无边框窗口标题栏：通栏深色，与页面融为一体 */
+.titleBar {
+  height: 36px;
+  flex: 0 0 36px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 0 0 12px;
+  background: var(--trae-bg-sidebar);
+  /* 与系统标题栏等价的拖拽区域：整个标题栏均可拖拽移动窗口 */
+  user-select: none;
+  border-bottom: 1px solid var(--trae-border-light);
+}
+
+.left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  /* 拖拽区域：左侧应用名区域可拖拽 */
+  height: 100%;
+}
+
+/* 中间拖拽占位：撑满左右之间的空间，使右侧按钮组靠右 */
+.drag {
+  flex: 1 1 auto;
+  height: 100%;
+}
+
+.appName {
+  font-size: var(--trae-font-size-sm);
+  font-weight: 600;
+  color: var(--trae-fg-bright);
+  letter-spacing: 0.3px;
+  /* 应用名文字本身不参与拖拽，避免选中 */
+  user-select: none;
+  white-space: nowrap;
+}
+
+.right {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 100%;
+}
+
+/* 普通工具按钮（侧边栏切换 / 设置 / 用户头像） */
+.btn {
+  height: 100%;
+  width: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 0;
+  color: var(--trae-fg-muted);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.btn:hover {
+  background: var(--trae-bg-hover);
+  color: var(--trae-fg-bright);
+}
+
+.active {
+  color: var(--trae-fg-bright);
+  background: var(--trae-bg-active);
+}
+
+.active:hover {
+  background: var(--trae-bg-active);
+  color: var(--trae-fg-bright);
+}
+
+/* 用户头像按钮：圆形描边，强调可点击占位 */
+.avatarBtn {
+  width: 26px;
+  height: 26px;
+  margin: 0 6px 0 4px;
+  border-radius: 50%;
+  border: 1px solid var(--trae-border-light);
+  background: var(--trae-bg-active);
+  color: var(--trae-fg-bright);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.avatarBtn:hover {
+  background: var(--trae-bg-light);
+  border-color: var(--trae-accent-dim);
+}
+
+.divider {
+  width: 1px;
+  height: 16px;
+  margin: 0 4px;
+  background: var(--trae-border-light);
+}
+
+/* 窗口控制按钮（最小化 / 最大化 / 关闭）：等宽方形，无圆角 */
+.winBtn {
+  height: 100%;
+  width: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--trae-fg-muted);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.winBtn:hover {
+  background: var(--trae-bg-hover);
+  color: var(--trae-fg-bright);
+}
+
+/* 关闭按钮 hover 使用暗红色，符合 Windows 标题栏习惯 */
+.closeBtn:hover {
+  background: #c42b1c;
+  color: #ffffff;
+}

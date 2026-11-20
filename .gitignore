@@ -14,4 +14,12 @@ Cargo.lock
 *.ipr
 out/
 
+# 本地运行时数据（勿提交）
+data/
+.trae/
+*.db
+*.db-shm
+*.db-wal
+*.pem
+
 

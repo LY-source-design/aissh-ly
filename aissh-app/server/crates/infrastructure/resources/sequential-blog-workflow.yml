@@ -1,0 +1,69 @@
+# ============================================================================
+# Sequential Workflow: 博客写作流水线
+# writer(写草稿) → reviewer(检查评审) → improver(润色改善)
+# ============================================================================
+config:
+  app-name: blog-seq
+  agent:
+    agent-id: blog-seq-001
+    agent-name: 博客顺序写作流水线
+    agent-desc: 写草稿 → 检查 → 改善
+  module:
+    ai-api:
+      base-url: https://llm-rixi3zb4pqino6vr.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+      api-key: ${AISSH_SUB_LLM_API_KEY}
+      completions-path: /chat/completions
+      embeddings-path: /embeddings
+    chat-model:
+      model: qwen3.7-flash
+      tool-mcp-list:
+        - sse:
+            name: qianfan-web-search
+            base-uri: https://qianfan.baidubce.com/v2/tools/web-search/mcp
+            request-timeout: 15000
+            headers:
+              Authorization: "Bearer ${AISSH_QIANFAN_MCP_TOKEN}"
+      tool-skills-list: []
+    agents:
+      - name: writer
+        description: 博客草稿撰写者
+        instruction: |
+          你是一个博客写作者。根据用户给的主题,写一篇结构完整的博客文章草稿(800字左右)。
+          需要使用 baidu-search 工具搜索相关信息来丰富内容。
+          输出完整的 Markdown 格式文章。
+        output-key: blog-draft
+
+      - name: reviewer
+        description: 博客质量审查者
+        instruction: |
+          你是一个专业的博客编辑。请审查上一步写作者的输出,从以下维度给出详细意见:
+          1. 结构是否清晰(开头/主体/结尾)
+          2. 内容是否充实、有无事实错误
+          3. 语言是否流畅、有无病句
+          4. 可以改进的具体建议
+          用中文输出审查意见清单。
+        output-key: blog-review
+
+      - name: improver
+        description: 博客润色改善者
+        instruction: |
+          你是一个资深文字润色专家。结合上一步 reviewer 给出的审查意见,
+          对原始草稿进行针对性的改善,输出最终版 Markdown 博客文章。
+          文章要保持 1000 字以上,结构清晰,语言流畅。
+        output-key: blog-final
+
+    # 事件通道(module 级,本 yml 内 writer/reviewer/improver + blogPipeline 共享)
+    # broadcast 走 factory.with_event_sink 注入(前端 SSE 订阅用),不在此配置
+    sinks:
+      - type: logging
+      - type: recording
+
+    agent-workflows:
+      - type: sequential
+        name: blogPipeline
+        sub-agents: [writer, reviewer, improver]
+        description: 写草稿 → 检查评审 → 改善润色
+
+    runner:
+      agent-name: blogPipeline
+      plugin-name-list: []

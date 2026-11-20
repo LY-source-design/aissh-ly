@@ -1,0 +1,44 @@
+[package]
+name = "infrastructure"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+domain = { path = "../domain" }
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+tracing = { workspace = true }
+
+# SSH 客户端(russh) 与密钥解析
+russh = { workspace = true }
+ssh-key = { workspace = true }
+
+# PKCS#1/PKCS#8(RSA) PEM 私钥解析（兼容 OpenSSH 之外的常见格式）
+rsa = { workspace = true }
+pem-rfc7468 = { workspace = true }
+
+# SFTP 文件传输(与 russh 0.63 匹配)
+russh-sftp = "3.0.1"
+
+# 本地数据库(SQLite)
+rusqlite = { workspace = true }
+
+# 凭据加密(AES-256-GCM)
+aes-gcm = { workspace = true }
+
+# Base64(密文 IV+CT 编码)
+base64 = { version = "0.22", features = ["std"] }
+
+tokio = { workspace = true, features = ["sync"] }
+parking_lot = { workspace = true }
+anyhow = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+
+# async_trait：让 domain 端口 trait 能在 impl 中使用 async fn
+async-trait = { workspace = true }
+
+# 长期记忆：LLM/Embedding 客户端（与主链路同源 rig）+ JSON
+rig = { workspace = true }
+serde_json = { workspace = true }
+# 长期记忆：中文分词（纯 Rust，词库编译进二进制）
+jieba-rs = "0.7"

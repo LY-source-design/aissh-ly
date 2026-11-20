@@ -1,0 +1,367 @@
+.sshPanel {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  background: var(--trae-bg-sidebar);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.header {
+  height: 34px;
+  flex: 0 0 34px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px 0 14px;
+  /* 去除底部分割线，依靠间距与明度差自然分层 */
+}
+
+.title {
+  flex: 1;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  color: var(--trae-fg-muted);
+}
+
+.actions {
+  display: flex;
+  gap: 2px;
+}
+
+.iconBtn {
+  padding: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  color: var(--trae-fg-muted);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.iconBtn:hover:not(:disabled) {
+  background: var(--trae-bg-hover);
+  color: var(--trae-fg);
+  border-color: transparent;
+}
+
+.iconBtn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.danger:hover {
+  color: var(--trae-error);
+}
+
+.warn:hover {
+  color: var(--trae-warn);
+}
+
+.banner {
+  flex: 0 0 auto;
+  margin: 6px 10px 0;
+  padding: 8px 12px;
+  background: rgba(244, 135, 113, 0.1);
+  border-radius: 6px;
+  color: var(--trae-error);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  /* 增加呼吸感，列表项左右留白 */
+  padding: 6px 6px 10px;
+}
+
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 48px 16px;
+  color: var(--trae-fg-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+.emptyIcon {
+  color: #4a4a4a;
+}
+
+.emptyText {
+  font-size: 12px;
+}
+
+/* 列表项：默认透明，hover 浅灰圆角块，选中左侧竖条指示器 */
+.item {
+  display: flex;
+  align-items: center;
+  padding: 0 10px;
+  height: 42px;
+  cursor: pointer;
+  position: relative;
+  gap: 8px;
+  border-radius: 6px;
+  margin: 1px 4px;
+  transition: background 0.12s;
+}
+
+.item:hover {
+  background: var(--trae-bg-hover);
+}
+
+/* 选中态：左侧竖条指示器 + 轻微背景加深 */
+.selected {
+  background: var(--trae-bg-active);
+}
+
+.selected::before {
+  content: "";
+  position: absolute;
+  left: -4px;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--trae-accent);
+}
+
+/* 已连接状态由左侧 itemStatus 的绿色指示标识，不再额外加边框分割 */
+
+.itemStatus {
+  width: 14px;
+  flex: 0 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.statusDot {
+  color: var(--trae-success);
+}
+
+.statusIdle {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--trae-border-light);
+}
+
+.itemInfo {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.itemName {
+  color: var(--trae-fg);
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.itemHost {
+  color: var(--trae-fg-muted);
+  font-size: 11px;
+  font-family: var(--trae-font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.itemActions {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  margin-right: 8px;
+}
+
+.item:hover .itemActions {
+  display: flex;
+}
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+}
+
+.form {
+  background: var(--trae-bg-panel);
+  border: 1px solid var(--trae-border-light);
+  border-radius: 8px;
+  width: 440px;
+  max-width: 90vw;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  box-shadow: var(--trae-shadow-pop);
+}
+
+.formHeader {
+  height: 40px;
+  flex: 0 0 40px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px 0 16px;
+  font-weight: 600;
+  color: var(--trae-fg-bright);
+  font-size: 13px;
+}
+
+.formBody {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+/* 字段辅助说明（如私钥文件上传提示/当前文件名） */
+.fieldHint {
+  color: var(--trae-fg-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.field input[type="file"] {
+  font-size: 12px;
+  color: var(--trae-fg);
+}
+
+.field input[type="file"]::file-selector-button {
+  background: var(--trae-bg-hover);
+  border: 1px solid var(--trae-border-light);
+  border-radius: 6px;
+  color: var(--trae-fg);
+  padding: 4px 10px;
+  margin-right: 8px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.field input[type="file"]:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.fieldRow {
+  display: flex;
+  gap: 12px;
+}
+
+.formFooter {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 12px 16px;
+}
+
+.primary {
+  background: var(--trae-accent);
+  border: 1px solid var(--trae-accent);
+  color: #fff;
+  padding: 6px 16px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.12s;
+  font-size: 13px;
+}
+
+.primary:hover:not(:disabled) {
+  background: var(--trae-accent-hover);
+  border-color: var(--trae-accent-hover);
+}
+
+.checkRow {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--trae-fg);
+  font-size: 12px;
+  cursor: pointer;
+  margin-bottom: 0;
+}
+
+.check input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+  cursor: pointer;
+}
+
+.formError {
+  color: var(--trae-error);
+  font-size: 12px;
+  background: rgba(244, 135, 113, 0.1);
+  border-radius: 6px;
+  padding: 8px 12px;
+  line-height: 1.4;
+}
+
+.detailBody {
+  padding: 16px;
+  overflow-y: auto;
+  max-height: 60vh;
+}
+
+.detailGrid {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.detailRow {
+  display: flex;
+  background: var(--trae-bg-app);
+  padding: 10px 12px;
+  gap: 12px;
+  align-items: flex-start;
+  border-radius: 6px;
+}
+
+.detailKey {
+  flex: 0 0 110px;
+  color: var(--trae-fg-muted);
+  font-size: 12px;
+}
+
+.detailVal {
+  flex: 1;
+  color: var(--trae-fg);
+  font-size: 12px;
+  font-family: var(--trae-font-mono);
+  word-break: break-all;
+}

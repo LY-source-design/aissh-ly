@@ -1,0 +1,61 @@
+# ============================================================================
+# Loop Workflow: 代码优化循环
+# coder(写/优化代码) → reviewer(检查+提意见) → 循环直到 reviewer 满意
+# ============================================================================
+config:
+  app-name: code-loop
+  agent:
+    agent-id: code-loop-001
+    agent-name: 代码优化循环器
+    agent-desc: 写代码 → 审查 → 循环直到输出 finish
+  module:
+    ai-api:
+      base-url: https://llm-rixi3zb4pqino6vr.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+      api-key: ${AISSH_SUB_LLM_API_KEY}
+      completions-path: /chat/completions
+      embeddings-path: /embeddings
+    chat-model:
+      model: qwen3.7-flash
+      tool-mcp-list:
+        - sse:
+            name: qianfan-web-search
+            base-uri: https://qianfan.baidubce.com/v2/tools/web-search/mcp
+            request-timeout: 15000
+            headers:
+              Authorization: "Bearer ${AISSH_QIANFAN_MCP_TOKEN}"
+      tool-skills-list: []
+    agents:
+      - name: coder
+        description: 代码实现者
+        instruction: |
+          你是一个程序员。根据用户需求编写或优化代码。
+          使用 baidu-search 搜索最佳实践和解决方案。
+          输出代码时使用 Markdown 代码块包裹,语言标注正确(如 ```rust, ```python)。
+        output-key: code-output
+
+      - name: reviewer
+        description: 代码审查者
+        instruction: |
+          你是一个严格的代码审查者。请审查上一步 coder 的输出:
+          - 代码是否有 bug 或安全隐患
+          - 是否有更简洁高效的写法
+          - 命名是否清晰
+          - 边界条件是否覆盖
+
+          如果代码已经足够好,输出: finish(代码已满足要求)
+          否则输出: 具体的改进意见清单,不要输出 finish。
+        output-key: code-review
+
+    # 事件通道(module 级,本 yml 内 coder/reviewer + codeRefine 共享)
+    sinks: [logging, recording]
+
+    agent-workflows:
+      - type: loop
+        name: codeRefine
+        sub-agents: [coder, reviewer]
+        max-iterations: 5
+        description: coder 写代码 → reviewer 审查 → 循环直到 finish
+
+    runner:
+      agent-name: codeRefine
+      plugin-name-list: []

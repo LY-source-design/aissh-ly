@@ -1,0 +1,164 @@
+.terminalPanel {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  /* 与主背景融合，不再做成独立“黑盒子” */
+  background: var(--trae-bg-app);
+  height: 100%;
+}
+
+.tabs {
+  height: 34px;
+  flex: 0 0 34px;
+  display: flex;
+  align-items: stretch;
+  /* 标签栏与终端区仅以明度差区分，去除底部分割线 */
+  background: var(--trae-bg-app);
+}
+
+.tabsInner {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  flex: 1;
+}
+
+.tabsActions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 6px 0 2px;
+}
+
+.iconBtn {
+  padding: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  color: var(--trae-fg-muted);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.iconBtn:hover:not(:disabled) {
+  background: var(--trae-bg-hover);
+  color: var(--trae-fg);
+}
+
+.tabEmpty {
+  color: var(--trae-fg-muted);
+  font-size: 12px;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+}
+
+.tab {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  margin-top: 4px;
+  padding: 0 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  color: var(--trae-fg-muted);
+  background: transparent;
+  white-space: nowrap;
+  font-size: 12px;
+  position: relative;
+  transition: background 0.12s, color 0.12s;
+}
+
+.tab:hover {
+  background: var(--trae-bg-hover);
+  color: var(--trae-fg);
+}
+
+.active {
+  background: var(--trae-bg-active);
+  color: var(--trae-fg-bright);
+}
+
+.tabName {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tabClose {
+  opacity: 0;
+  padding: 2px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--trae-fg);
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.tab:hover .tabClose,
+.active .tabClose {
+  opacity: 0.7;
+}
+
+.tabClose:hover {
+  opacity: 1 !important;
+  background: var(--trae-bg-light);
+}
+
+.body {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+}
+
+.termHost {
+  width: 100%;
+  height: 100%;
+  padding: 8px 10px;
+  overflow: hidden;
+}
+
+.termHost :global(.xterm) {
+  height: 100%;
+}
+
+.termHost :global(.xterm-viewport)::-webkit-scrollbar {
+  width: 8px;
+}
+
+.placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: var(--trae-fg-muted);
+}
+
+.placeholderIcon {
+  color: #4a4a4a;
+}
+
+.placeholderTitle {
+  font-size: 14px;
+  color: var(--trae-fg);
+  font-weight: 500;
+}
+
+.placeholderSub {
+  font-size: 12px;
+}
