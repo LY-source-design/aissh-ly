@@ -67,6 +67,31 @@ npm run dev            # 构建前端 + bridge 并启动 tauri dev
 npm run build:release
 ```
 
+## 环境变量配置
+
+仓库与配置文件（`crates/infrastructure/resources/*.yml`）中不存放任何明文密钥，统一以 `${VAR}` 占位符引用环境变量，运行前请在环境中提供真实值：
+
+| 环境变量 | 用途 | 引用位置 |
+|---|---|---|
+| `AISSH_MAIN_LLM_API_KEY` | SSH Agent 主模型 API 密钥 | `ssh-agent.yml`（ai-api） |
+| `AISSH_SUB_LLM_API_KEY` | 子智能体 / 工作流 / embedding 模型 API 密钥 | `ssh-agent.yml`（embedding-api）、`sub-agent-demo.yml`、`sequential-blog-workflow.yml`、`parallel-blog-workflow.yml`、`loop-code-workflow.yml`、`crates/domain/tests/test_rig_api.rs` |
+| `AISSH_SKILLS_LLM_API_KEY` | Skills Agent 模型 API 密钥 | `skills-agent.yml` |
+| `AISSH_QIANFAN_MCP_TOKEN` | 百度千帆 web-search MCP 鉴权 Token | `ssh-agent.yml`、`sequential-blog-workflow.yml`、`parallel-blog-workflow.yml`、`loop-code-workflow.yml` |
+
+配置示例：
+
+```bash
+# Windows (PowerShell)
+$env:AISSH_MAIN_LLM_API_KEY = "sk-..."
+$env:AISSH_QIANFAN_MCP_TOKEN = "bce-v3/..."
+
+# Linux / macOS
+export AISSH_MAIN_LLM_API_KEY="sk-..."
+export AISSH_QIANFAN_MCP_TOKEN="bce-v3/..."
+```
+
+> 本地含明文密钥的调试配置请使用 `*.local.yml`（已被 `.gitignore` 忽略），切勿提交。
+
 ## 说明
 
 - `data/`（SQLite 数据库、密钥）与 `.trae/`、`*.pem` 均为运行时/本地文件，已加入 `.gitignore`，请勿提交

@@ -22,7 +22,7 @@ config:
             base-uri: https://qianfan.baidubce.com/v2/tools/web-search/mcp
             request-timeout: 15000
             headers:
-              Authorization: "Bearer ${AISSH_QIANFAN_MCP_TOKEN}"
+              Authorization: "${AISSH_QIANFAN_MCP_TOKEN}"
       tool-skills-list: []
     agents:
       - name: writer-1

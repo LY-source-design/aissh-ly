@@ -30,8 +30,6 @@ config:
     agent-desc: SSH 智能运维助手，编排诊断与变更子智能体在远程服务器上执行操作
   module:
     ai-api:
-#      base-url: https://api.stepfun.com/step_plan/v1
-#      api-key: ${AISSH_SKILLS_LLM_API_KEY}
       base-url: https://api.liuya.online/v1
       api-key: ${AISSH_MAIN_LLM_API_KEY}
       completions-path: /chat/completions
@@ -52,7 +50,7 @@ config:
             base-uri: https://qianfan.baidubce.com/v2/tools/web-search/mcp
             request-timeout: 15000
             headers:
-              Authorization: "Bearer ${AISSH_QIANFAN_MCP_TOKEN}"
+              Authorization: "${AISSH_QIANFAN_MCP_TOKEN}"
       # Skills 技能书(module 全局层):agent/skills/{app-name}/common = 全局,本 yml 内所有 agent 默认可用
       # resource 路径基于 ArmoryFactory 注入的 SkillLoaderConfig.resource_base 解析
       # 渐进披露:Skill 工具描述列技能清单,模型按需激活获取全文
